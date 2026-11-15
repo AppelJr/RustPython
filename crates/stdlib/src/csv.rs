@@ -6,10 +6,11 @@ mod _csv {
     use crate::vm::{
         AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, TryFromObject,
         VirtualMachine,
-        builtins::{PyBaseExceptionRef, PyInt, PyStr, PyType, PyTypeRef, PyUtf8StrRef},
-        function::{ArgIterable, ArgumentError, FromArgs, FuncArgs, OptionalArg, Param},
+        builtins::{PyBaseExceptionRef, PyInt, PyStr, PyStrRef, PyType, PyTypeRef},
+        function::{ArgIterable, FuncArgs, KwArgs, OptionalArg},
         protocol::{PyIter, PyIterReturn, PyNumber},
-        types::{Callable, Constructor, IterNext, Iterable, SelfIter},
+        types::{Constructor, IterNext, Iterable, SelfIter},
+        vm::thread::PyOperation,
     };
     use alloc::fmt;
     use itertools::Itertools;
@@ -48,7 +49,7 @@ mod _csv {
         )
     }
 
-    static GLOBAL_HASHMAP: LazyLock<Mutex<HashMap<String, PyDialect>>> = LazyLock::new(|| {
+    static GLOBAL_HASHMAP: LazyLock<Mutex<HashMap<Wtf8Buf, PyDialect>>> = LazyLock::new(|| {
         let m = HashMap::new();
         Mutex::new(m)
     });
@@ -73,13 +74,17 @@ mod _csv {
         )
     }
 
+    fn utf8_data<'a>(s: &'a PyStr, vm: &VirtualMachine) -> PyResult<&'a str> {
+        core::str::from_utf8(s.as_bytes()).map_err(|e| new_not_utf8_error(vm, s.as_bytes(), e))
+    }
+
     #[pyattr]
     #[pyclass(module = "_csv", name = "Dialect")]
     #[derive(Debug, PyPayload, Clone)]
     struct PyDialect {
-        delimiter: u8,
-        quotechar: Option<u8>,
-        escapechar: Option<u8>,
+        delimiter: char,
+        quotechar: Option<char>,
+        escapechar: Option<char>,
         doublequote: bool,
         skipinitialspace: bool,
         lineterminator: String,
@@ -99,12 +104,12 @@ mod _csv {
     impl PyDialect {
         #[pygetset]
         fn delimiter(zelf: &Py<Self>, vm: &VirtualMachine) -> PyRef<PyStr> {
-            vm.ctx.new_str(format!("{}", zelf.delimiter as char))
+            vm.ctx.new_str(zelf.delimiter)
         }
 
         #[pygetset]
         fn quotechar(zelf: &Py<Self>, vm: &VirtualMachine) -> Option<PyRef<PyStr>> {
-            Some(vm.ctx.new_str(format!("{}", zelf.quotechar? as char)))
+            Some(vm.ctx.new_str(zelf.quotechar?))
         }
 
         #[pygetset]
@@ -129,11 +134,11 @@ mod _csv {
 
         #[pygetset]
         fn escapechar(zelf: &Py<Self>, vm: &VirtualMachine) -> Option<PyRef<PyStr>> {
-            Some(vm.ctx.new_str(format!("{}", zelf.escapechar? as char)))
+            Some(vm.ctx.new_str(zelf.escapechar?))
         }
 
-        #[pygetset(name = "strict")]
-        fn get_strict(zelf: &Py<Self>) -> bool {
+        #[pygetset]
+        fn strict(zelf: &Py<Self>) -> bool {
             zelf.strict
         }
     }
@@ -143,7 +148,7 @@ mod _csv {
         obj: &PyObject,
         name: &str,
         allow_none: bool,
-    ) -> PyResult<Option<u8>> {
+    ) -> PyResult<Option<char>> {
         if allow_none && vm.is_none(obj) {
             return Ok(None);
         }
@@ -174,13 +179,13 @@ mod _csv {
     fn parse_single_char(
         s: &Py<PyStr>,
         error: impl Fn(usize) -> PyBaseExceptionRef,
-    ) -> PyResult<u8> {
+    ) -> PyResult<char> {
         let ch = s
             .as_wtf8()
             .code_points()
             .exactly_one()
             .map_err(|_| error(s.char_len()))?;
-        u8::try_from(ch.to_u32()).map_err(|_| error(s.char_len()))
+        ch.to_char().ok_or_else(|| error(s.char_len()))
     }
 
     #[derive(FromArgs)]
@@ -190,58 +195,48 @@ mod _csv {
     }
 
     #[pyfunction]
-    fn register_dialect(
-        name: PyObjectRef,
-        opts: FormatOptions,
-        vm: &VirtualMachine,
-    ) -> PyResult<()> {
+    fn register_dialect(name: PyObjectRef, opts: DialectArg, vm: &VirtualMachine) -> PyResult<()> {
         let name = name
             .downcast::<PyStr>()
-            .map_err(|_| vm.new_type_error("argument 0 must be a string"))?;
-
-        let name: PyUtf8StrRef = name.try_into_utf8(vm)?;
+            .map_err(|_| vm.new_type_error("dialect name must be a string"))?;
 
         let dialect = opts.result(vm)?;
         validate_dialect(vm, &dialect)?;
         GLOBAL_HASHMAP
             .lock()
-            .insert(name.as_str().to_owned(), dialect);
+            .insert(name.as_wtf8().to_owned(), dialect);
 
         Ok(())
     }
 
+    // Hash a non-str name as the dict lookup would; only str names are registered.
+    fn registry_key(name: PyObjectRef, vm: &VirtualMachine) -> PyResult<PyStrRef> {
+        match name.downcast::<PyStr>() {
+            Ok(name) => Ok(name),
+            Err(obj) => {
+                obj.hash(vm)?;
+                Err(new_csv_error(vm, "unknown dialect"))
+            }
+        }
+    }
+
     #[pyfunction]
     fn get_dialect(DialectName { name }: DialectName, vm: &VirtualMachine) -> PyResult<PyDialect> {
-        let name = name.downcast::<PyStr>().map_err(|obj| {
-            new_csv_error(
-                vm,
-                format!("argument 0 must be a string, not '{}'", obj.class().name()),
-            )
-        })?;
-
-        let name: PyUtf8StrRef = name.try_into_utf8(vm)?;
-        let g = GLOBAL_HASHMAP.lock();
-
-        if let Some(dialect) = g.get(name.as_str()) {
-            return Ok(dialect.clone());
-        }
-
-        Err(new_csv_error(vm, "unknown dialect"))
+        let name = registry_key(name, vm)?;
+        let dialect = GLOBAL_HASHMAP.lock().get(name.as_wtf8()).cloned();
+        dialect.ok_or_else(|| new_csv_error(vm, "unknown dialect"))
     }
 
     #[pyfunction]
     fn unregister_dialect(DialectName { name }: DialectName, vm: &VirtualMachine) -> PyResult<()> {
-        let name = name.downcast::<PyStr>().map_err(|obj| {
-            new_csv_error(
-                vm,
-                format!("argument 0 must be a string, not '{}'", obj.class().name()),
-            )
-        })?;
+        // PyDict_Pop misses on an empty dict without hashing the key.
+        if GLOBAL_HASHMAP.lock().is_empty() {
+            return Err(new_csv_error(vm, "unknown dialect"));
+        }
+        let name = registry_key(name, vm)?;
+        let removed = GLOBAL_HASHMAP.lock().remove(name.as_wtf8());
 
-        let name: PyUtf8StrRef = name.try_into_utf8(vm)?;
-        let mut g = GLOBAL_HASHMAP.lock();
-
-        if let Some(_removed) = g.remove(name.as_str()) {
+        if removed.is_some() {
             return Ok(());
         }
 
@@ -250,10 +245,9 @@ mod _csv {
 
     #[pyfunction]
     fn list_dialects(vm: &VirtualMachine) -> rustpython_vm::builtins::PyListRef {
-        let g = GLOBAL_HASHMAP.lock();
-        let t = g
-            .keys()
-            .cloned()
+        let names = GLOBAL_HASHMAP.lock().keys().cloned().collect_vec();
+        let t = names
+            .into_iter()
             .map(|x| vm.ctx.new_str(x).into())
             .collect_vec();
         // .iter().map(|x| vm.ctx.new_str(x.clone()).into_pyobject(vm)).collect_vec();
@@ -268,39 +262,39 @@ mod _csv {
 
     #[pyfunction]
     fn field_size_limit(args: FieldSizeLimitArgs, vm: &VirtualMachine) -> PyResult<isize> {
-        let old_size = GLOBAL_FIELD_LIMIT.lock().to_owned();
         if let OptionalArg::Present(limit) = args.new_limit {
-            let Ok(new_size) = limit.try_int(vm) else {
-                return Err(vm.new_type_error("limit must be an integer"));
-            };
-            *GLOBAL_FIELD_LIMIT.lock() = new_size.try_to_primitive::<isize>(vm)?;
+            let new_size = limit
+                .downcast_ref_if_exact::<PyInt>(vm)
+                .ok_or_else(|| vm.new_type_error("limit must be an integer"))?
+                .try_to_primitive::<isize>(vm)?;
+            Ok(core::mem::replace(
+                &mut *GLOBAL_FIELD_LIMIT.lock(),
+                new_size,
+            ))
+        } else {
+            Ok(*GLOBAL_FIELD_LIMIT.lock())
         }
-        Ok(old_size)
     }
 
     #[pyfunction]
-    fn reader(iterable: PyIter, options: FormatOptions, vm: &VirtualMachine) -> PyResult<Reader> {
+    fn reader(iterable: PyIter, options: DialectArg, vm: &VirtualMachine) -> PyResult<Reader> {
         let dialect = options.result(vm)?;
         Ok(Reader {
             iter: iterable,
+            operation: PyOperation::new(vm),
             state: PyMutex::new(ReadState {
                 line_num: 0,
-                generation: 0,
+                parser: CsvParser::new(*GLOBAL_FIELD_LIMIT.lock()),
             }),
             dialect,
         })
     }
 
     #[pyfunction]
-    fn writer(
-        fileobj: PyObjectRef,
-        options: FormatOptions,
-        vm: &VirtualMachine,
-    ) -> PyResult<Writer> {
+    fn writer(fileobj: PyObjectRef, options: DialectArg, vm: &VirtualMachine) -> PyResult<Writer> {
         let write = match vm.get_attribute_opt(&fileobj, "write")? {
-            Some(write_meth) => write_meth,
-            None if fileobj.is_callable() => fileobj,
-            None => {
+            Some(write) if write.is_callable() => write,
+            _ => {
                 return Err(vm.new_type_error(r#"argument 1 must have a "write" method"#));
             }
         };
@@ -308,7 +302,7 @@ mod _csv {
 
         Ok(Writer {
             write,
-            state: PyMutex::new(()),
+            operation: PyOperation::new(vm),
             dialect,
         })
     }
@@ -362,102 +356,79 @@ mod _csv {
         }
     }
 
-    #[derive(Default)]
-    struct FormatOptions {
-        dialect: Option<PyObjectRef>,
-        delimiter: Option<PyObjectRef>,
-        doublequote: Option<PyObjectRef>,
-        escapechar: Option<PyObjectRef>,
-        lineterminator: Option<PyObjectRef>,
-        quotechar: Option<PyObjectRef>,
-        quoting: Option<PyObjectRef>,
-        skipinitialspace: Option<PyObjectRef>,
-        strict: Option<PyObjectRef>,
+    #[derive(FromArgs)]
+    struct DialectArg {
+        #[pyarg(positional, optional)]
+        dialect: OptionalArg<PyObjectRef>,
+        #[pyarg(flatten)]
+        fmtparams: KwArgs,
     }
 
-    impl FromArgs for FormatOptions {
-        const PARAMS: Option<&'static [Param]> = Some(&[
-            Param {
-                name: "dialect",
-                kind: rustpython_vm::function::ParamKind::PositionalOrKeyword,
-                default: Some(rustpython_vm::function::DefaultRepr::Str("excel")),
-            },
-            Param::var_keyword("fmtparams"),
-        ]);
-
-        fn from_args(vm: &VirtualMachine, args: &mut FuncArgs) -> Result<Self, ArgumentError> {
-            let res = Self {
-                dialect: args.take_positional_keyword("dialect"),
-                delimiter: args.kwargs.swap_remove("delimiter"),
-                doublequote: args.kwargs.swap_remove("doublequote"),
-                escapechar: args.kwargs.swap_remove("escapechar"),
-                lineterminator: args.kwargs.swap_remove("lineterminator"),
-                quotechar: args.kwargs.swap_remove("quotechar"),
-                quoting: args.kwargs.swap_remove("quoting"),
-                skipinitialspace: args.kwargs.swap_remove("skipinitialspace"),
-                strict: args.kwargs.swap_remove("strict"),
-            };
-
-            if let Some(last_arg) = args.kwargs.pop() {
-                // The dialect is parsed by a parser of its own, which has no
-                // name to give the message.
-                return Err(ArgumentError::Exception(
-                    vm.new_unexpected_keyword_type_error(None, &last_arg.0.to_string()),
-                ));
-            }
-            Ok(res)
+    impl DialectArg {
+        fn result(self, vm: &VirtualMachine) -> PyResult<PyDialect> {
+            // Reader, writer and registration accept only one positional dialect.
+            // Its format parameters are bound by Dialect after their own inputs.
+            FuncArgs::new(
+                self.dialect.into_option().into_iter().collect::<Vec<_>>(),
+                self.fmtparams,
+            )
+            .bind::<FormatOptions>(vm)?
+            .result(vm)
         }
+    }
+
+    #[derive(FromArgs)]
+    struct FormatOptions {
+        #[pyarg(any, optional)]
+        dialect: OptionalArg<PyObjectRef>,
+        #[pyarg(any, optional)]
+        delimiter: OptionalArg<PyObjectRef>,
+        #[pyarg(any, optional)]
+        doublequote: OptionalArg<PyObjectRef>,
+        #[pyarg(any, optional)]
+        escapechar: OptionalArg<PyObjectRef>,
+        #[pyarg(any, optional)]
+        lineterminator: OptionalArg<PyObjectRef>,
+        #[pyarg(any, optional)]
+        quotechar: OptionalArg<PyObjectRef>,
+        #[pyarg(any, optional)]
+        quoting: OptionalArg<PyObjectRef>,
+        #[pyarg(any, optional)]
+        skipinitialspace: OptionalArg<PyObjectRef>,
+        #[pyarg(any, optional)]
+        strict: OptionalArg<PyObjectRef>,
     }
 
     fn validate_dialect(vm: &VirtualMachine, dialect: &PyDialect) -> PyResult<()> {
-        let special = |name: &str, value: u8| {
-            if matches!(value, b'\r' | b'\n') {
-                Err(vm.new_value_error(format!(
-                    "{name} must be a single character, not a line break"
-                )))
-            } else {
-                Ok(())
+        let check_char = |name: &str, value: Option<char>, allow_space: bool| {
+            let Some(value) = value else {
+                return Ok(());
+            };
+            if matches!(value, '\r' | '\n') || (value == ' ' && !allow_space) {
+                return Err(vm.new_value_error(format!("bad {name} value")));
             }
+            if dialect.lineterminator.contains(value) {
+                return Err(vm.new_value_error(format!("bad {name} or lineterminator value")));
+            }
+            Ok(())
         };
 
-        special("delimiter", dialect.delimiter)?;
-        if let Some(quotechar) = dialect.quotechar {
-            special("quotechar", quotechar)?;
-        }
-        if let Some(escapechar) = dialect.escapechar {
-            special("escapechar", escapechar)?;
-        }
+        check_char("delimiter", Some(dialect.delimiter), true)?;
+        check_char("escapechar", dialect.escapechar, !dialect.skipinitialspace)?;
+        check_char("quotechar", dialect.quotechar, !dialect.skipinitialspace)?;
 
-        if dialect.skipinitialspace
-            && (matches!(dialect.escapechar, Some(b' ')) || matches!(dialect.quotechar, Some(b' ')))
-        {
-            return Err(vm.new_value_error(
-                "escapechar or quotechar cannot be a space when skipinitialspace is enabled",
-            ));
-        }
-
-        let values: [(&str, Option<u8>); 3] = [
+        let values = [
             ("delimiter", Some(dialect.delimiter)),
-            ("quotechar", dialect.quotechar),
             ("escapechar", dialect.escapechar),
+            ("quotechar", dialect.quotechar),
         ];
         for (index, (left_name, left)) in values.iter().enumerate() {
             for (right_name, right) in values.iter().skip(index + 1) {
                 if left.is_some() && left == right {
-                    return Err(vm.new_value_error(format!(
-                        "{left_name} and {right_name} cannot be the same"
-                    )));
+                    return Err(
+                        vm.new_value_error(format!("bad {left_name} or {right_name} value"))
+                    );
                 }
-            }
-            if left.is_some_and(|value| {
-                dialect
-                    .lineterminator
-                    .chars()
-                    .any(|character| character == value as char)
-            }) {
-                return Err(vm.new_value_error(format!(
-                    "{left_name} and lineterminator cannot be the same"
-                )));
             }
         }
         Ok(())
@@ -465,7 +436,9 @@ mod _csv {
 
     impl FormatOptions {
         fn result(mut self, vm: &VirtualMachine) -> PyResult<PyDialect> {
-            if let Some(obj) = self.dialect.take() {
+            if let OptionalArg::Present(obj) =
+                core::mem::replace(&mut self.dialect, OptionalArg::Missing)
+            {
                 let obj = if obj.downcast_ref::<PyStr>().is_some() {
                     get_dialect(DialectName { name: obj }, vm)?
                         .into_ref(&vm.ctx)
@@ -473,12 +446,12 @@ mod _csv {
                 } else {
                     obj
                 };
-                // CPython ignores attribute lookup errors, but not errors converting
-                // the retrieved values. Read all non-overridden attributes first.
+                // Read all non-overridden attributes before converting their values.
                 macro_rules! fill_from_dialect {
                     ($($name:ident),* $(,)?) => {
-                        $(if self.$name.is_none() {
-                            self.$name = obj.get_attr(stringify!($name), vm).ok();
+                        $(if self.$name.is_missing() {
+                            self.$name = vm.get_attribute_opt(&obj, stringify!($name))?
+                                .map_or(OptionalArg::Missing, OptionalArg::Present);
                         })*
                     };
                 }
@@ -492,23 +465,23 @@ mod _csv {
                     skipinitialspace,
                     strict,
                 );
-                self.dialect = Some(obj);
+                self.dialect = OptionalArg::Present(obj);
             }
 
             let delimiter = match &self.delimiter {
-                Some(obj) => parse_char(vm, obj, "delimiter", false)?.unwrap(),
-                None => b',',
+                OptionalArg::Present(obj) => parse_char(vm, obj, "delimiter", false)?.unwrap(),
+                OptionalArg::Missing => ',',
             };
             let doublequote = match &self.doublequote {
-                Some(obj) => obj.try_to_bool(vm)?,
-                None => true,
+                OptionalArg::Present(obj) => obj.try_to_bool(vm)?,
+                OptionalArg::Missing => true,
             };
             let escapechar = match &self.escapechar {
-                Some(obj) => parse_char(vm, obj, "escapechar", true)?,
-                None => None,
+                OptionalArg::Present(obj) => parse_char(vm, obj, "escapechar", true)?,
+                OptionalArg::Missing => None,
             };
             let lineterminator = match &self.lineterminator {
-                Some(obj) => {
+                OptionalArg::Present(obj) => {
                     let value = obj.downcast_ref::<PyStr>().ok_or_else(|| {
                         vm.new_type_error(format!(
                             r#""lineterminator" must be a string, not {}"#,
@@ -521,14 +494,14 @@ mod _csv {
                     // sentinel terminator (see `writerow`).
                     parse_lineterminator(vm, value)?.to_owned()
                 }
-                None => "\r\n".to_owned(),
+                OptionalArg::Missing => "\r\n".to_owned(),
             };
             let quotechar = match &self.quotechar {
-                Some(obj) => parse_char(vm, obj, "quotechar", true)?,
-                None => Some(b'"'),
+                OptionalArg::Present(obj) => parse_char(vm, obj, "quotechar", true)?,
+                OptionalArg::Missing => Some('"'),
             };
             let quoting = match &self.quoting {
-                Some(obj) => {
+                OptionalArg::Present(obj) => {
                     if !obj.class().is(vm.ctx.types.int_type) {
                         return Err(vm.new_type_error(format!(
                             r#""quoting" must be an integer, not {}"#,
@@ -539,21 +512,21 @@ mod _csv {
                         .unwrap()
                         .try_to_primitive::<i32>(vm)?
                 }
-                None => QuoteStyle::Minimal as i32,
+                OptionalArg::Missing => QuoteStyle::Minimal as i32,
             };
             let skipinitialspace = match &self.skipinitialspace {
-                Some(obj) => obj.try_to_bool(vm)?,
-                None => false,
+                OptionalArg::Present(obj) => obj.try_to_bool(vm)?,
+                OptionalArg::Missing => false,
             };
             let strict = match &self.strict {
-                Some(obj) => obj.try_to_bool(vm)?,
-                None => false,
+                OptionalArg::Present(obj) => obj.try_to_bool(vm)?,
+                OptionalArg::Missing => false,
             };
 
             // Validate the quoting value only after all field conversions.
             let quoting = QuoteStyle::try_from(quoting as isize)
                 .map_err(|_| vm.new_type_error(r#"bad "quoting" value"#))?;
-            let quoting = if quotechar.is_none() && self.quoting.is_none() {
+            let quoting = if quotechar.is_none() && self.quoting.is_missing() {
                 QuoteStyle::None
             } else {
                 quoting
@@ -578,13 +551,16 @@ mod _csv {
 
     struct ReadState {
         line_num: u64,
-        generation: u64,
+        parser: CsvParser,
     }
 
     #[pyclass(no_attr, module = "_csv", name = "reader", traverse)]
     #[derive(PyPayload)]
     pub(super) struct Reader {
         iter: PyIter,
+        #[pytraverse(skip)]
+        operation: PyOperation,
+        // The shared parser owns only native data, never Python references.
         #[pytraverse(skip)]
         state: PyMutex<ReadState>,
         #[pytraverse(skip)]
@@ -627,16 +603,66 @@ mod _csv {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum ParserInput {
-        Byte(u8),
+        Char(char),
         Eol,
     }
 
     const EOL: ParserInput = ParserInput::Eol;
 
+    enum ParsedField {
+        String(String),
+        Float(f64),
+        None,
+    }
+
+    impl ParsedField {
+        fn into_object(self, vm: &VirtualMachine) -> PyObjectRef {
+            match self {
+                Self::String(value) => vm.ctx.new_str(value).into(),
+                Self::Float(value) => vm.ctx.new_float(value).into(),
+                Self::None => vm.ctx.none(),
+            }
+        }
+    }
+
+    enum ReadError {
+        Csv(String),
+        Float(String),
+        Utf8(Vec<u8>, core::str::Utf8Error),
+    }
+
+    impl ReadError {
+        fn advanced() -> Self {
+            Self::Csv("iterator has already advanced the reader".to_owned())
+        }
+
+        // Exception construction can allocate or invoke Python: never call
+        // this while borrowing the shared parser.
+        fn into_exception(self, vm: &VirtualMachine) -> PyBaseExceptionRef {
+            match self {
+                Self::Csv(message) => new_csv_error(vm, message),
+                Self::Float(field) => {
+                    let field = vm.ctx.new_str(field);
+                    crate::vm::builtins::invalid_float_literal_error(field.as_object(), vm)
+                }
+                Self::Utf8(bytes, error) => new_not_utf8_error(vm, &bytes, error),
+            }
+        }
+    }
+
+    fn row_result(fields: Vec<ParsedField>, vm: &VirtualMachine) -> PyIterReturn {
+        let fields = fields
+            .into_iter()
+            .map(|field| field.into_object(vm))
+            .collect();
+        PyIterReturn::Return(vm.ctx.new_list(fields).into())
+    }
+
     struct CsvParser {
         state: ParserState,
-        fields: Vec<PyObjectRef>,
-        field: Vec<u8>,
+        fields: Option<Vec<ParsedField>>,
+        field: String,
+        field_len: usize,
         unquoted_field: bool,
         field_limit: isize,
     }
@@ -645,49 +671,50 @@ mod _csv {
         fn new(field_limit: isize) -> Self {
             Self {
                 state: ParserState::StartRecord,
-                fields: Vec::new(),
-                field: Vec::new(),
+                fields: Some(Vec::new()),
+                field: String::new(),
+                field_len: 0,
                 unquoted_field: false,
                 field_limit,
             }
         }
 
-        fn into_result(self, vm: &VirtualMachine) -> PyIterReturn {
-            PyIterReturn::Return(vm.ctx.new_list(self.fields).into())
-        }
-
-        fn add_byte(&mut self, byte: u8, vm: &VirtualMachine) -> PyResult<()> {
-            if self.field_limit < 0 || self.field.len() >= self.field_limit as usize {
-                return Err(new_csv_error(
-                    vm,
-                    format!("field larger than field limit ({})", self.field_limit),
-                ));
+        fn add_char(&mut self, ch: char) -> Result<(), ReadError> {
+            if self.field_limit < 0 || self.field_len >= self.field_limit as usize {
+                return Err(ReadError::Csv(format!(
+                    "field larger than field limit ({})",
+                    self.field_limit
+                )));
             }
-            self.field.push(byte);
+            self.field.push(ch);
+            self.field_len += 1;
             Ok(())
         }
 
-        fn save_field(&mut self, quoting: QuoteStyle, vm: &VirtualMachine) -> PyResult<()> {
+        fn save_field(&mut self, quoting: QuoteStyle) -> Result<(), ReadError> {
             let field = if self.unquoted_field
                 && self.field.is_empty()
                 && matches!(quoting, QuoteStyle::Notnull | QuoteStyle::Strings)
             {
-                vm.ctx.none()
+                ParsedField::None
+            } else if self.unquoted_field
+                && !self.field.is_empty()
+                && matches!(quoting, QuoteStyle::Nonnumeric | QuoteStyle::Strings)
+            {
+                let normalized =
+                    crate::common::str::transform_decimal_and_space_to_ascii(self.field.trim());
+                let value = crate::vm::literal::float::parse_bytes(normalized.as_bytes())
+                    .ok_or_else(|| ReadError::Float(self.field.clone()))?;
+                ParsedField::Float(value)
             } else {
-                let value = core::str::from_utf8(&self.field)
-                    .map_err(|e| new_not_utf8_error(vm, &self.field, e))?;
-                let field: PyObjectRef = vm.ctx.new_str(value).into();
-                if self.unquoted_field
-                    && !self.field.is_empty()
-                    && matches!(quoting, QuoteStyle::Nonnumeric | QuoteStyle::Strings)
-                {
-                    PyType::call(vm.ctx.types.float_type, vec![field].into(), vm)?
-                } else {
-                    field
-                }
+                ParsedField::String(self.field.clone())
             };
-            self.fields.push(field);
+            self.fields
+                .as_mut()
+                .ok_or_else(ReadError::advanced)?
+                .push(field);
             self.field.clear();
+            self.field_len = 0;
             Ok(())
         }
 
@@ -695,86 +722,84 @@ mod _csv {
             &mut self,
             input: ParserInput,
             dialect: &PyDialect,
-            vm: &VirtualMachine,
-        ) -> PyResult<()> {
+        ) -> Result<(), ReadError> {
             match self.state {
                 ParserState::StartRecord => match input {
                     ParserInput::Eol => {}
-                    ParserInput::Byte(b'\r' | b'\n') => self.state = ParserState::EatCrnl,
+                    ParserInput::Char('\r' | '\n') => self.state = ParserState::EatCrnl,
                     _ => {
                         self.state = ParserState::StartField;
-                        return self.process_parser_input(input, dialect, vm);
+                        return self.process_parser_input(input, dialect);
                     }
                 },
                 ParserState::StartField => {
                     self.unquoted_field = true;
                     match input {
-                        ParserInput::Eol | ParserInput::Byte(b'\r' | b'\n') => {
-                            self.save_field(dialect.quoting, vm)?;
+                        ParserInput::Eol | ParserInput::Char('\r' | '\n') => {
+                            self.save_field(dialect.quoting)?;
                             self.state = state_after_record_end(input);
                         }
-                        ParserInput::Byte(byte)
+                        ParserInput::Char(ch)
                             if dialect.quoting != QuoteStyle::None
-                                && dialect.quotechar == Some(byte) =>
+                                && dialect.quotechar == Some(ch) =>
                         {
                             self.unquoted_field = false;
                             self.state = ParserState::InQuotedField;
                         }
-                        ParserInput::Byte(byte) if dialect.escapechar == Some(byte) => {
+                        ParserInput::Char(ch) if dialect.escapechar == Some(ch) => {
                             self.state = ParserState::EscapedChar;
                         }
-                        ParserInput::Byte(b' ') if dialect.skipinitialspace => {}
-                        ParserInput::Byte(byte) if byte == dialect.delimiter => {
-                            self.save_field(dialect.quoting, vm)?;
+                        ParserInput::Char(' ') if dialect.skipinitialspace => {}
+                        ParserInput::Char(ch) if ch == dialect.delimiter => {
+                            self.save_field(dialect.quoting)?;
                         }
-                        ParserInput::Byte(byte) => {
-                            self.add_byte(byte, vm)?;
+                        ParserInput::Char(ch) => {
+                            self.add_char(ch)?;
                             self.state = ParserState::InField;
                         }
                     }
                 }
                 ParserState::EscapedChar => match input {
-                    ParserInput::Byte(byte @ (b'\r' | b'\n')) => {
-                        self.add_byte(byte, vm)?;
+                    ParserInput::Char(ch @ ('\r' | '\n')) => {
+                        self.add_char(ch)?;
                         self.state = ParserState::AfterEscapedCrnl;
                     }
                     ParserInput::Eol => {
-                        self.add_byte(b'\n', vm)?;
+                        self.add_char('\n')?;
                         self.state = ParserState::InField;
                     }
-                    ParserInput::Byte(byte) => {
-                        self.add_byte(byte, vm)?;
+                    ParserInput::Char(ch) => {
+                        self.add_char(ch)?;
                         self.state = ParserState::InField;
                     }
                 },
                 ParserState::AfterEscapedCrnl => {
                     if input != ParserInput::Eol {
                         self.state = ParserState::InField;
-                        return self.process_parser_input(input, dialect, vm);
+                        return self.process_parser_input(input, dialect);
                     }
                 }
                 ParserState::InField => match input {
-                    ParserInput::Eol | ParserInput::Byte(b'\r' | b'\n') => {
-                        self.save_field(dialect.quoting, vm)?;
+                    ParserInput::Eol | ParserInput::Char('\r' | '\n') => {
+                        self.save_field(dialect.quoting)?;
                         self.state = state_after_record_end(input);
                     }
-                    ParserInput::Byte(byte) if dialect.escapechar == Some(byte) => {
+                    ParserInput::Char(ch) if dialect.escapechar == Some(ch) => {
                         self.state = ParserState::EscapedChar;
                     }
-                    ParserInput::Byte(byte) if byte == dialect.delimiter => {
-                        self.save_field(dialect.quoting, vm)?;
+                    ParserInput::Char(ch) if ch == dialect.delimiter => {
+                        self.save_field(dialect.quoting)?;
                         self.state = ParserState::StartField;
                     }
-                    ParserInput::Byte(byte) => self.add_byte(byte, vm)?,
+                    ParserInput::Char(ch) => self.add_char(ch)?,
                 },
                 ParserState::InQuotedField => match input {
                     ParserInput::Eol => {}
-                    ParserInput::Byte(byte) if dialect.escapechar == Some(byte) => {
+                    ParserInput::Char(ch) if dialect.escapechar == Some(ch) => {
                         self.state = ParserState::EscapeInQuotedField;
                     }
-                    ParserInput::Byte(byte)
-                        if dialect.quoting != QuoteStyle::None
-                            && dialect.quotechar == Some(byte) =>
+                    ParserInput::Char(ch)
+                        if dialect.quoting != QuoteStyle::None && dialect.quotechar == Some(ch) =>
                     {
                         self.state = if dialect.doublequote {
                             ParserState::QuoteInQuotedField
@@ -782,57 +807,53 @@ mod _csv {
                             ParserState::InField
                         };
                     }
-                    ParserInput::Byte(byte) => self.add_byte(byte, vm)?,
+                    ParserInput::Char(ch) => self.add_char(ch)?,
                 },
                 ParserState::EscapeInQuotedField => {
-                    let byte = match input {
-                        ParserInput::Eol => b'\n',
-                        ParserInput::Byte(byte) => byte,
+                    let ch = match input {
+                        ParserInput::Eol => '\n',
+                        ParserInput::Char(ch) => ch,
                     };
-                    self.add_byte(byte, vm)?;
+                    self.add_char(ch)?;
                     self.state = ParserState::InQuotedField;
                 }
                 ParserState::QuoteInQuotedField => match input {
-                    ParserInput::Byte(byte)
-                        if dialect.quoting != QuoteStyle::None
-                            && dialect.quotechar == Some(byte) =>
+                    ParserInput::Char(ch)
+                        if dialect.quoting != QuoteStyle::None && dialect.quotechar == Some(ch) =>
                     {
-                        self.add_byte(byte, vm)?;
+                        self.add_char(ch)?;
                         self.state = ParserState::InQuotedField;
                     }
-                    ParserInput::Byte(byte) if byte == dialect.delimiter => {
-                        self.save_field(dialect.quoting, vm)?;
+                    ParserInput::Char(ch) if ch == dialect.delimiter => {
+                        self.save_field(dialect.quoting)?;
                         self.state = ParserState::StartField;
                     }
-                    ParserInput::Eol | ParserInput::Byte(b'\r' | b'\n') => {
-                        self.save_field(dialect.quoting, vm)?;
+                    ParserInput::Eol | ParserInput::Char('\r' | '\n') => {
+                        self.save_field(dialect.quoting)?;
                         self.state = state_after_record_end(input);
                     }
-                    ParserInput::Byte(byte) if !dialect.strict => {
-                        self.add_byte(byte, vm)?;
+                    ParserInput::Char(ch) if !dialect.strict => {
+                        self.add_char(ch)?;
                         self.state = ParserState::InField;
                     }
-                    ParserInput::Byte(_) => {
-                        return Err(new_csv_error(
-                            vm,
-                            format!(
-                                "'{}' expected after '{}'",
-                                dialect.delimiter as char,
-                                dialect.quotechar.unwrap_or_default() as char,
-                            ),
-                        ));
+                    ParserInput::Char(_) => {
+                        return Err(ReadError::Csv(format!(
+                            "'{}' expected after '{}'",
+                            dialect.delimiter,
+                            dialect.quotechar.unwrap_or_default(),
+                        )));
                     }
                 },
                 ParserState::EatCrnl => match input {
-                    ParserInput::Byte(b'\r' | b'\n') => {}
+                    ParserInput::Char('\r' | '\n') => {}
                     ParserInput::Eol => self.state = ParserState::StartRecord,
-                    ParserInput::Byte(_) => {
-                        return Err(new_csv_error(
-                            vm,
+                    ParserInput::Char(_) => {
+                        return Err(ReadError::Csv(
                             concat!(
                                 "new-line character seen in unquoted field - ",
                                 "do you need to open the file with newline=''?"
-                            ),
+                            )
+                            .to_owned(),
                         ));
                     }
                 },
@@ -849,81 +870,110 @@ mod _csv {
         }
     }
 
-    fn next_input_item(zelf: &Py<Reader>, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
-        let generation = zelf.state.lock().generation;
-        // Advancing user code may re-enter this reader, so do not hold its lock here.
-        let result = zelf.iter.next(vm)?;
-        let mut state = zelf.state.lock();
-        if state.generation != generation {
-            return Err(new_csv_error(
-                vm,
-                "iterator has already advanced the reader",
-            ));
-        }
-        if matches!(result, PyIterReturn::Return(_)) {
-            state.generation += 1;
-        }
-        Ok(result)
-    }
-
     fn finish_at_true_eof(
-        mut parser: CsvParser,
+        parser: &mut CsvParser,
         dialect: &PyDialect,
-        vm: &VirtualMachine,
-    ) -> PyResult<PyIterReturn> {
+    ) -> Result<Option<Vec<ParsedField>>, ReadError> {
+        // A reentrant call may already have returned the pending row.
+        if parser.fields.is_none() {
+            return Ok(None);
+        }
         let has_unfinished_record =
             !parser.field.is_empty() || parser.state == ParserState::InQuotedField;
         if !has_unfinished_record {
-            return Ok(PyIterReturn::StopIteration(None));
+            return Ok(None);
         }
         if dialect.strict {
-            return Err(new_csv_error(vm, "unexpected end of data"));
+            return Err(ReadError::Csv("unexpected end of data".to_owned()));
         }
-        parser.save_field(dialect.quoting, vm)?;
-        Ok(parser.into_result(vm))
+        parser.save_field(dialect.quoting)?;
+        Ok(parser.fields.take())
     }
 
     impl IterNext for Reader {
         fn next(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
-            let mut parser = CsvParser::new(*GLOBAL_FIELD_LIMIT.lock());
+            zelf.operation.with(vm, || {
+                let field_limit = *GLOBAL_FIELD_LIMIT.lock();
+                zelf.state.lock().parser = CsvParser::new(field_limit);
 
-            loop {
-                match next_input_item(zelf, vm)? {
-                    PyIterReturn::Return(obj) => {
-                        let string = obj.downcast::<PyStr>().map_err(|obj| {
-                            new_csv_error(
-                                vm,
-                                format!(
-                                    concat!(
-                                        "iterator should return strings, not {} ",
-                                        "(the file should be opened in text mode)"
+                loop {
+                    // Input callbacks may reenter this reader. No parser borrow
+                    // or payload guard survives the call.
+                    match zelf.iter.next(vm)? {
+                        PyIterReturn::Return(obj) => {
+                            let string = obj.downcast::<PyStr>().map_err(|obj| {
+                                new_csv_error(
+                                    vm,
+                                    format!(
+                                        concat!(
+                                            "iterator should return strings, not {} ",
+                                            "(the file should be opened in text mode)"
+                                        ),
+                                        obj.class().name()
                                     ),
-                                    obj.class().name()
-                                ),
-                            )
-                        })?;
+                                )
+                            })?;
 
-                        zelf.state.lock().line_num += 1;
-                        parser.field_limit = *GLOBAL_FIELD_LIMIT.lock();
-                        for &byte in string.as_bytes() {
-                            parser.process_parser_input(
-                                ParserInput::Byte(byte),
-                                &zelf.dialect,
-                                vm,
-                            )?;
-                        }
+                            let field_limit = *GLOBAL_FIELD_LIMIT.lock();
+                            let parsed = (|| {
+                                let mut state = zelf.state.lock();
+                                if state.parser.fields.is_none() {
+                                    return Err(ReadError::advanced());
+                                }
+                                state.line_num += 1;
+                                state.parser.field_limit = field_limit;
+                                let text =
+                                    core::str::from_utf8(string.as_bytes()).map_err(|error| {
+                                        ReadError::Utf8(string.as_bytes().to_vec(), error)
+                                    })?;
+                                for ch in text.chars() {
+                                    state.parser.process_parser_input(
+                                        ParserInput::Char(ch),
+                                        &zelf.dialect,
+                                    )?;
+                                }
+                                Ok(())
+                            })();
+                            // A str subclass can execute Python on destruction.
+                            // CPython drops the input before processing EOL.
+                            drop(string);
+                            parsed.map_err(|error| error.into_exception(vm))?;
 
-                        // Virtual EOL marks an iterator-item boundary, not true EOF.
-                        parser.process_parser_input(EOL, &zelf.dialect, vm)?;
-                        if parser.state == ParserState::StartRecord {
-                            return Ok(parser.into_result(vm));
+                            let field_limit = *GLOBAL_FIELD_LIMIT.lock();
+                            let completed = (|| {
+                                let mut state = zelf.state.lock();
+                                let parser = &mut state.parser;
+                                if parser.fields.is_none() {
+                                    return Err(ReadError::advanced());
+                                }
+                                parser.field_limit = field_limit;
+                                parser.process_parser_input(EOL, &zelf.dialect)?;
+                                Ok(if parser.state == ParserState::StartRecord {
+                                    parser.fields.take()
+                                } else {
+                                    None
+                                })
+                            })()
+                            .map_err(|error| error.into_exception(vm))?;
+                            if let Some(fields) = completed {
+                                return Ok(row_result(fields, vm));
+                            }
                         }
-                    }
-                    PyIterReturn::StopIteration(_) => {
-                        return finish_at_true_eof(parser, &zelf.dialect, vm);
+                        PyIterReturn::StopIteration(value) => {
+                            drop(value);
+                            let finished = {
+                                let mut state = zelf.state.lock();
+                                finish_at_true_eof(&mut state.parser, &zelf.dialect)
+                            }
+                            .map_err(|error| error.into_exception(vm))?;
+                            return Ok(finished
+                                .map_or(PyIterReturn::StopIteration(None), |fields| {
+                                    row_result(fields, vm)
+                                }));
+                        }
                     }
                 }
-            }
+            })
         }
     }
 
@@ -932,7 +982,7 @@ mod _csv {
     pub(super) struct Writer {
         write: PyObjectRef,
         #[pytraverse(skip)]
-        state: PyMutex<()>,
+        operation: PyOperation,
         #[pytraverse(skip)]
         dialect: PyDialect,
     }
@@ -944,8 +994,8 @@ mod _csv {
     }
 
     fn write_quoted_field(
-        output: &mut Vec<u8>,
-        data: &[u8],
+        output: &mut String,
+        data: &str,
         dialect: &PyDialect,
         vm: &VirtualMachine,
     ) -> PyResult<()> {
@@ -953,22 +1003,22 @@ mod _csv {
             .quotechar
             .ok_or_else(|| vm.new_type_error("quotechar must be set if quoting enabled"))?;
         output.push(quotechar);
-        for &byte in data {
-            if byte == quotechar {
+        for ch in data.chars() {
+            if ch == quotechar {
                 if dialect.doublequote {
                     output.push(quotechar);
                     output.push(quotechar);
                 } else if let Some(escapechar) = dialect.escapechar {
                     output.push(escapechar);
-                    output.push(byte);
+                    output.push(ch);
                 } else {
                     return Err(new_csv_error(vm, "need to escape, but no escapechar set"));
                 }
             } else {
-                if dialect.escapechar == Some(byte) {
-                    output.push(byte);
+                if dialect.escapechar == Some(ch) {
+                    output.push(ch);
                 }
-                output.push(byte);
+                output.push(ch);
             }
         }
         output.push(quotechar);
@@ -976,83 +1026,71 @@ mod _csv {
     }
 
     fn write_unquoted_field(
-        output: &mut Vec<u8>,
-        data: &[u8],
+        output: &mut String,
+        data: &str,
         dialect: &PyDialect,
         vm: &VirtualMachine,
     ) -> PyResult<()> {
-        let mut data = data;
-        while let Some((&byte, rest)) = data.split_first() {
-            if field_needs_escape(data, dialect) {
+        for ch in data.chars() {
+            if char_needs_escape(ch, dialect) {
                 let escapechar = dialect
                     .escapechar
                     .ok_or_else(|| new_csv_error(vm, "need to escape, but no escapechar set"))?;
                 output.push(escapechar);
             }
-            output.push(byte);
-            data = rest;
+            output.push(ch);
         }
         Ok(())
     }
 
-    fn data_contains_lineterminator_char(data: &[u8], dialect: &PyDialect) -> bool {
-        dialect.lineterminator.chars().any(|character| {
-            let mut encoded = [0; 4];
-            let character = character.encode_utf8(&mut encoded).as_bytes();
-            data.windows(character.len())
-                .any(|window| window == character)
+    fn field_needs_quotes(data: &str, dialect: &PyDialect) -> bool {
+        data.chars().any(|ch| {
+            ch == dialect.delimiter
+                || (dialect.doublequote && dialect.quotechar == Some(ch))
+                || matches!(ch, '\r' | '\n')
+                || dialect.lineterminator.contains(ch)
         })
     }
 
-    fn data_starts_with_lineterminator_char(data: &[u8], dialect: &PyDialect) -> bool {
-        dialect.lineterminator.chars().any(|character| {
-            let mut encoded = [0; 4];
-            let character = character.encode_utf8(&mut encoded).as_bytes();
-            data.starts_with(character)
-        })
-    }
-
-    fn field_needs_quotes(data: &[u8], dialect: &PyDialect) -> bool {
-        data.iter().any(|&byte| {
-            byte == dialect.delimiter
-                || (dialect.doublequote && dialect.quotechar == Some(byte))
-                || matches!(byte, b'\r' | b'\n')
-        }) || data_contains_lineterminator_char(data, dialect)
-    }
-
-    fn field_needs_escape(data: &[u8], dialect: &PyDialect) -> bool {
-        let byte = data[0];
-        byte == dialect.delimiter
-            || dialect.quotechar == Some(byte)
-            || dialect.escapechar == Some(byte)
-            || matches!(byte, b'\r' | b'\n')
-            || data_starts_with_lineterminator_char(data, dialect)
-    }
-
-    fn write_lineterminator(output: &mut Vec<u8>, terminator: &str) {
-        output.extend_from_slice(terminator.as_bytes());
+    fn char_needs_escape(ch: char, dialect: &PyDialect) -> bool {
+        ch == dialect.delimiter
+            || dialect.quotechar == Some(ch)
+            || dialect.escapechar == Some(ch)
+            || matches!(ch, '\r' | '\n')
+            || dialect.lineterminator.contains(ch)
     }
 
     #[pyclass(flags(DISALLOW_INSTANTIATION))]
     impl Writer {
-        #[pygetset(name = "dialect")]
-        fn get_dialect(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyDialect {
+        #[pygetset]
+        fn dialect(zelf: &Py<Self>, _vm: &VirtualMachine) -> PyDialect {
             zelf.dialect.clone()
         }
 
         #[pymethod]
         fn writerow(zelf: &Py<Self>, row: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-            let _state = zelf.state.lock();
-            let row: ArgIterable =
-                ArgIterable::try_from_object(vm, row.to_owned()).map_err(|_e| {
-                    new_csv_error(
-                        vm,
-                        format!("'{}' object is not iterable", row.class().name()),
-                    )
-                })?;
-            let fields = row.iter(vm)?.collect::<PyResult<Vec<_>>>()?;
+            zelf.operation
+                .with(vm, || Self::writerow_impl(zelf, &row, vm))
+        }
+
+        fn writerow_impl(zelf: &Py<Self>, row: &PyObjectRef, vm: &VirtualMachine) -> PyResult {
+            let iter = row.get_iter(vm).map_err(|error| {
+                if error.fast_isinstance(vm.ctx.exceptions.type_error) {
+                    let message = {
+                        let name = row.class().slot_name();
+                        let end = name.floor_char_boundary(name.len().min(200));
+                        format!("iterable expected, not {}", &name[..end])
+                    };
+                    new_csv_error(vm, message)
+                } else {
+                    error
+                }
+            })?;
+            let fields = iter
+                .into_iter::<PyObjectRef>(vm)
+                .collect::<PyResult<Vec<_>>>()?;
             let single_field = fields.len() == 1;
-            let mut output = Vec::new();
+            let mut output = String::new();
 
             for (index, field) in fields.into_iter().enumerate() {
                 if index > 0 {
@@ -1060,12 +1098,12 @@ mod _csv {
                 }
 
                 let stringified;
-                let (data, is_str, is_none): (&[u8], bool, bool) = match_class!(match field {
-                    ref s @ PyStr => (s.as_bytes(), true, false),
-                    crate::builtins::PyNone => (b"", false, true),
+                let (data, is_str, is_none): (&str, bool, bool) = match_class!(match field {
+                    ref s @ PyStr => (utf8_data(s, vm)?, true, false),
+                    crate::builtins::PyNone => ("", false, true),
                     ref obj => {
                         stringified = obj.str(vm)?;
-                        (stringified.as_bytes(), false, false)
+                        (utf8_data(&stringified, vm)?, false, false)
                     }
                 });
 
@@ -1085,7 +1123,7 @@ mod _csv {
                 }
 
                 if data.is_empty()
-                    && zelf.dialect.delimiter == b' '
+                    && zelf.dialect.delimiter == ' '
                     && zelf.dialect.skipinitialspace
                     && (zelf.dialect.quoting == QuoteStyle::None
                         || (is_none
@@ -1110,7 +1148,7 @@ mod _csv {
 
                 if zelf.dialect.quoting != QuoteStyle::None
                     && ((data.is_empty()
-                        && zelf.dialect.delimiter == b' '
+                        && zelf.dialect.delimiter == ' '
                         && zelf.dialect.skipinitialspace)
                         || (single_field && data.is_empty())
                         || (!should_quote && field_needs_quotes(data, &zelf.dialect)))
@@ -1125,10 +1163,8 @@ mod _csv {
                 }
             }
 
-            write_lineterminator(&mut output, &zelf.dialect.lineterminator);
-            let s =
-                core::str::from_utf8(&output).map_err(|e| new_not_utf8_error(vm, &output, e))?;
-            zelf.write.call((s,), vm)
+            output.push_str(&zelf.dialect.lineterminator);
+            zelf.write.call((output,), vm)
         }
 
         #[pymethod]

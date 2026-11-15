@@ -1,9 +1,11 @@
 use crate::error::Diagnostic;
+use crate::item::ItemLike;
+use crate::metadata::{AttributeDoc, NestedMeta};
 use crate::pystructseq::PyStructSequenceMeta;
 use crate::util::{
     ALL_ALLOWED_NAMES, AttrItemMeta, AttributeExt, ClassItemMeta, ContentItem, ContentItemInner,
-    ErrorVec, ItemMeta, ItemNursery, ModuleItemMeta, SimpleItemMeta, internal_doc_tokens,
-    iter_use_idents, pyclass_ident_and_attrs,
+    ErrorVec, FunctionItemMeta, ItemMeta, ItemNursery, ModuleItemMeta, SimpleItemMeta,
+    flags_signature_doc_tokens, internal_doc_tokens, iter_use_idents, pyclass_ident_and_attrs,
 };
 use core::str::FromStr;
 use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
@@ -11,8 +13,6 @@ use quote::{ToTokens, format_ident, quote, quote_spanned};
 
 use std::collections::HashSet;
 use syn::{Attribute, Ident, Item, Result, parse_quote, spanned::Spanned};
-use syn_ext::ext::*;
-use syn_ext::types::NestedMeta;
 
 /// A `with(...)` item that may be gated by `#[cfg(...)]` attributes.
 pub struct WithItem {
@@ -171,9 +171,13 @@ pub(crate) fn impl_pymodule(args: PyModuleArgs, module_item: Item) -> Result<Tok
         explicit_name: module_meta.optional_name().is_some(),
         ..Default::default()
     };
-    let items = module_item.items_mut().ok_or_else(|| {
-        module_meta.new_meta_error("requires actual module, not a module declaration")
-    })?;
+    let items = module_item
+        .content
+        .as_mut()
+        .map(|(_, items)| items)
+        .ok_or_else(|| {
+            module_meta.new_meta_error("requires actual module, not a module declaration")
+        })?;
 
     // collect to context
     for item in items.iter_mut() {
@@ -395,8 +399,8 @@ pub(crate) fn impl_pymodule(args: PyModuleArgs, module_item: Item) -> Result<Tok
             pub(crate) fn __init_dict(
                 vm: &::rustpython_vm::VirtualMachine,
                 module: &::rustpython_vm::Py<::rustpython_vm::builtins::PyModule>,
-            ) {
-                ::rustpython_vm::builtins::PyModule::__init_dict_from_def(vm, module);
+            ) -> ::rustpython_vm::PyResult<()> {
+                ::rustpython_vm::builtins::PyModule::__init_dict_from_def(vm, module)
             }
         },
     ]);
@@ -449,7 +453,7 @@ where
     while let Some((_, attr)) = iter.peek() {
         // take all cfgs but no py items
         let attr = *attr;
-        if let Some(ident) = attr.get_ident() {
+        if let Some(ident) = attr.path().get_ident() {
             let attr_name = ident.to_string();
             if attr_name == "cfg" {
                 cfgs.push(attr.clone());
@@ -464,7 +468,7 @@ where
     let mut py_attrs = Vec::new();
     for (i, attr) in iter {
         // take py items but no cfgs
-        let attr_name = if let Some(ident) = attr.get_ident() {
+        let attr_name = if let Some(ident) = attr.path().get_ident() {
             ident.to_string()
         } else {
             continue;
@@ -670,14 +674,15 @@ impl ModuleItem for FunctionItem {
         let ident = &func.sig().ident;
 
         let item_attr = args.attrs.remove(self.index());
-        let item_meta = SimpleItemMeta::from_attr(ident.clone(), &item_attr)?;
+        let item_meta = FunctionItemMeta::from_attr(ident.clone(), &item_attr)?;
 
         let py_name = item_meta.simple_name()?;
+        let mut flags_signatures = vec![item_meta.signature_from_flags()?];
         let mut py_names = vec![py_name];
         for attr_index in self.py_attrs.iter().rev() {
             let mut loop_unit = || {
                 let attr_attr = args.attrs.remove(*attr_index);
-                let item_meta = SimpleItemMeta::from_attr(ident.clone(), &attr_attr)?;
+                let item_meta = FunctionItemMeta::from_attr(ident.clone(), &attr_attr)?;
 
                 let py_name = item_meta.simple_name()?;
                 if py_names.iter().any(|name| name == &py_name) {
@@ -686,6 +691,7 @@ impl ModuleItem for FunctionItem {
                         &format!("`{py_name}` is duplicated name for multiple py* attribute"),
                     ));
                 }
+                flags_signatures.push(item_meta.signature_from_flags()?);
                 py_names.push(py_name);
                 Ok(())
             };
@@ -697,7 +703,8 @@ impl ModuleItem for FunctionItem {
         let rust_doc = args.attrs.doc().filter(|doc| !doc.is_empty());
         let docs = py_names
             .iter()
-            .map(|py_name| {
+            .zip(flags_signatures)
+            .map(|(py_name, from_flags)| {
                 let db_doc = if rust_doc.is_some() {
                     None
                 } else {
@@ -706,7 +713,11 @@ impl ModuleItem for FunctionItem {
                     })
                 };
                 let doc = crate::class_docs::item_doc_tokens(db_doc, rust_doc.clone());
-                internal_doc_tokens(func.sig(), py_name, None, doc, None, Some("$module"))
+                if from_flags {
+                    flags_signature_doc_tokens(func.sig(), py_name, doc)
+                } else {
+                    internal_doc_tokens(func.sig(), py_name, None, doc, None, Some("$module"))
+                }
             })
             .collect();
 

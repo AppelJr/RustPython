@@ -37,7 +37,6 @@ getrandom = { workspace = true }
 libc = { workspace = true }
 num-traits = { workspace = true }
 parking_lot = { workspace = true }
-paste = { workspace = true }
 pkcs8 = { workspace = true, features = ["encryption", "pkcs5", "pem"], optional = true }
 rustls = { workspace = true, default-features = false, features = ["std", "tls12"], optional = true }
 rustls-pemfile = { workspace = true, optional = true }
@@ -77,9 +76,14 @@ libloading = { workspace = true, optional = true }
 libffi = { workspace = true, features = ["system"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+mach2 = { workspace = true }
 system-configuration = { workspace = true }
 
+[target.'cfg(any(all(target_os = "linux", not(target_env = "uclibc")), target_os = "macos", windows))'.dependencies]
+object = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
+paste = { workspace = true }
 memchr.workspace = true
 junction = { workspace = true }
 schannel = { workspace = true }
@@ -97,7 +101,9 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Environment",
+    "Win32_System_EventLog",
     "Win32_System_Ole",
     "Win32_System_IO",
     "Win32_System_Ioctl",

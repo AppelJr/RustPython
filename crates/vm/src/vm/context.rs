@@ -361,7 +361,7 @@ impl Context {
             PyType::__new__,
             PyMethodFlags::METHOD,
             ItemDoc::static_text(
-                "__new__($type, /, *args, **kwargs)\n--\n\nCreate and return a new object.  See help(type) for accurate signature.",
+                "__new__($type, *args, **kwargs)\n--\n\nCreate and return a new object.  See help(type) for accurate signature.",
             ),
         );
         let empty_str = unsafe { string_pool.intern("", types.str_type.to_owned()) };
@@ -508,7 +508,7 @@ impl Context {
     }
 
     #[inline]
-    fn latin1_singleton_index(s: &PyStr) -> Option<u8> {
+    pub(crate) fn latin1_singleton_index(s: &PyStr) -> Option<u8> {
         let mut cps = s.as_wtf8().code_points();
         let cp = cps.next()?;
 
@@ -659,19 +659,12 @@ impl Context {
     where
         F: IntoPyNativeFn<FKind>,
     {
-        let def = PyMethodDef {
+        let payload = HeapMethodDef::with_owned_function(
             name,
-            func: Box::leak(Box::new(f.into_func())),
-            flags: flags.with_call_convention(F::ARGS),
-            #[cfg(feature = "doc")]
-            doc_off: doc.offset,
-            #[cfg(feature = "doc")]
-            doc_len: doc.len,
-            #[cfg(feature = "doc")]
-            doc_body_pending: false,
-            doc: doc.text,
-        };
-        let payload = HeapMethodDef::new(def);
+            Box::new(f.into_func()),
+            flags.with_call_convention(F::ARGS),
+            doc,
+        );
         PyRef::new_ref(payload, self.types.method_def.to_owned(), None)
     }
 

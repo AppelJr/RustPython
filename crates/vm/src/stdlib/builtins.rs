@@ -3,7 +3,7 @@
 //! Implements the list of [builtin Python functions](https://docs.python.org/3/library/builtins.html).
 use crate::{Py, VirtualMachine, builtins::PyModule, class::PyClassImpl};
 pub(crate) use builtins::{DOC, module_def};
-pub use builtins::{ascii, print, reversed};
+pub use builtins::{ascii, print};
 
 #[pymodule]
 mod builtins {
@@ -11,27 +11,28 @@ mod builtins {
         AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, TryFromObject,
         VirtualMachine,
         builtins::{
-            PyByteArray, PyBytes, PyDictRef, PyStr, PyStrRef, PyTuple, PyTupleRef, PyType,
-            PyUtf8StrRef,
-            enumerate::PyReverseSequenceIterator,
+            PyAnyDict, PyByteArray, PyBytes, PyComplex, PyFloat, PyInt, PyStr, PyStrRef, PyTuple,
+            PyTupleRef, PyType, PyUtf8StrRef,
             function::{PyCell, PyCellRef, PyFunction},
             iter::PyCallableIterator,
-            list::{PyList, SortOptions},
+            list::{PyList, PyListRef, SortOptions},
+            try_bigint_to_f64,
         },
         bytecode,
         common::hash::PyHash,
         function::{
-            ArgCallable, ArgIndex, ArgIntoBool, ArgIterable, ArgMapping, ArgStrOrBytesLike, Either,
-            FsPath, FuncArgs, KwArgs, NameKws, OptionalArg, PosArgs,
+            ArgCallable, ArgIndex, ArgIntoBool, ArgMapping, ArgSpec, ArgStrOrBytesLike,
+            ArgumentError, Either, FromArgs, FsPath, FuncArgs, KwArgs, NameObjects, OptionalArg,
+            Param, PosArgs,
         },
         protocol::{PyIter, PyIterReturn},
         py_io,
-        readline::{Readline, ReadlineResult},
-        stdlib::sys,
+        readline::ReadlineResult,
         types::PyComparisonOp,
         vm::compile_mode::{CompileStart, CompilerFlags, compile_future_features_from_flags},
     };
     use itertools::Itertools;
+    use num_complex::Complex64;
     use num_traits::{Signed, ToPrimitive};
     use rustpython_common::wtf8::CodePoint;
 
@@ -40,28 +41,43 @@ mod builtins {
         "can't compile() to bytecode when the `codegen` feature of rustpython is disabled";
 
     #[pyfunction]
-    fn abs(x: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-        vm._abs(&x)
+    fn abs(number: PyObjectRef, vm: &VirtualMachine) -> PyResult {
+        vm._abs(&number)
     }
 
     #[pyfunction]
-    fn all(iterable: ArgIterable<ArgIntoBool>, vm: &VirtualMachine) -> PyResult<bool> {
-        for item in iterable.iter(vm)? {
-            if !item?.into_bool() {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+    fn all(iterable: PyObjectRef, vm: &VirtualMachine) -> PyResult<bool> {
+        all_or_any(&iterable, false, vm)
     }
 
     #[pyfunction]
-    fn any(iterable: ArgIterable<ArgIntoBool>, vm: &VirtualMachine) -> PyResult<bool> {
-        for item in iterable.iter(vm)? {
-            if item?.into_bool() {
-                return Ok(true);
+    fn any(iterable: PyObjectRef, vm: &VirtualMachine) -> PyResult<bool> {
+        all_or_any(&iterable, true, vm)
+    }
+
+    fn all_or_any(iterable: &PyObject, short_circuit: bool, vm: &VirtualMachine) -> PyResult<bool> {
+        let iter = iterable.get_iter(vm)?;
+        // Cache the slot, not __next__: the wrapper still looks up the method
+        // after callbacks mutate the iterator's type.
+        let next = iter.class().slots().iternext.load().ok_or_else(|| {
+            vm.new_type_error(format!(
+                "'{}' object is not an iterator",
+                iter.class().slot_name()
+            ))
+        })?;
+        loop {
+            match next(&iter, vm)? {
+                PyIterReturn::Return(item) => {
+                    let truth = item.try_to_bool(vm);
+                    if truth? == short_circuit {
+                        return Ok(short_circuit);
+                    }
+                }
+                PyIterReturn::StopIteration(_value) => {
+                    return Ok(!short_circuit);
+                }
             }
         }
-        Ok(false)
     }
 
     #[pyfunction]
@@ -70,8 +86,8 @@ mod builtins {
     }
 
     #[pyfunction]
-    fn bin(number: ArgIndex) -> String {
-        let number = number.into_int_ref();
+    fn bin(integer: ArgIndex) -> String {
+        let number = integer.into_int_ref();
         let x = number.as_bigint();
         if x.is_negative() {
             format!("-0b{:b}", x.abs())
@@ -408,7 +424,7 @@ mod builtins {
     }
 
     #[pyfunction]
-    fn dir(obj: OptionalArg<PyObjectRef>, vm: &VirtualMachine) -> PyResult<PyList> {
+    fn dir(obj: OptionalArg<PyObjectRef>, vm: &VirtualMachine) -> PyResult<PyListRef> {
         vm.dir(obj.into_option())
     }
 
@@ -425,6 +441,26 @@ mod builtins {
         locals: Option<ArgMapping>,
     }
 
+    /// `_PyEval_EnsureBuiltins`
+    fn ensure_builtins(globals: &PyAnyDict, vm: &VirtualMachine) -> PyResult<()> {
+        if globals
+            .inner_getitem_opt(identifier!(vm, __builtins__), vm)?
+            .is_some()
+        {
+            return Ok(());
+        }
+        // PyEval_GetBuiltins
+        let builtins =
+            crate::frame::current_builtins().unwrap_or_else(|| vm.builtins.dict().into());
+        match globals.as_mutable() {
+            Some(dict) => dict.inner_setitem(identifier!(vm, __builtins__), builtins, vm),
+            None => globals
+                .as_object()
+                .set_item(identifier!(vm, __builtins__), builtins, vm)
+                .map_err(|_| vm.new_type_error("cannot assign __builtins__ to frozendict globals")),
+        }
+    }
+
     impl ScopeArgs {
         fn make_scope(
             self,
@@ -436,21 +472,23 @@ mod builtins {
                 vm: &VirtualMachine,
                 func_name: &'static str,
             ) -> PyResult<()> {
-                if !globals.fast_isinstance(vm.ctx.types.dict_type) {
+                if !globals.fast_isinstance(vm.ctx.types.dict_type)
+                    && !globals.fast_isinstance(vm.ctx.types.frozendict_type)
+                {
                     return Err(match func_name {
                         "eval" => {
                             let is_mapping = globals.mapping_unchecked().check();
                             vm.new_type_error(if is_mapping {
-                                "globals must be a real dict; try eval(expr, {}, mapping)"
+                                "globals must be a real dict or a frozendict; try eval(expr, {}, mapping)"
                             } else {
-                                "globals must be a dict"
+                                "globals must be a dict or a frozendict"
                             })
                         }
                         "exec" => vm.new_type_error(format!(
-                            "exec() globals must be a dict, not {}",
+                            "exec() globals must be a dict or a frozendict, not {}",
                             globals.class().name()
                         )),
-                        _ => vm.new_type_error("globals must be a dict"),
+                        _ => vm.new_type_error("globals must be a dict or a frozendict"),
                     });
                 }
                 Ok(())
@@ -460,15 +498,11 @@ mod builtins {
                 Some(globals) => {
                     validate_globals_dict(&globals, vm, func_name)?;
 
-                    let globals = PyDictRef::try_from_object(vm, globals)?;
-                    if !globals.contains_key(identifier!(vm, __builtins__), vm) {
-                        let builtins_dict = vm.builtins.dict().into();
-                        globals.set_item(identifier!(vm, __builtins__), builtins_dict, vm)?;
-                    }
+                    let globals = PyRef::<PyAnyDict>::try_from_object(vm, globals)?;
                     (
                         globals.clone(),
                         self.locals
-                            .unwrap_or_else(|| ArgMapping::from_dict_exact(globals.clone())),
+                            .unwrap_or_else(|| ArgMapping::from_anydict_exact(globals.clone())),
                     )
                 }
                 None => (
@@ -481,7 +515,9 @@ mod builtins {
                 ),
             };
 
-            let scope = crate::scope::Scope::with_builtins(Some(locals), globals, vm);
+            ensure_builtins(&globals, vm)?;
+
+            let scope = crate::scope::Scope::new(Some(locals), globals);
             Ok(scope)
         }
     }
@@ -650,6 +686,7 @@ mod builtins {
         func: &str,
         closure: Option<PyRef<PyTuple<PyCellRef>>>,
     ) -> PyResult {
+        let from_string = matches!(&source, Either::B(_));
         // Determine code object:
         let code_obj = match source {
             #[cfg(feature = "rustpython-compiler")]
@@ -659,8 +696,18 @@ mod builtins {
                 if let Some(code) = crate::frame::current_code() {
                     opts.future_features = code.flags & bytecode::CodeFlags::FUTURE_MASK;
                 }
-                vm.compile_with_opts(source, mode, "<string>", opts)
-                    .map_err(|err| err.into_pyexception(vm, Some(source)))?
+                let module = scope
+                    .globals
+                    .inner_getitem_opt(identifier!(vm, __name__), vm)?;
+                vm.compile_with_opts_and_module_object(
+                    source,
+                    mode,
+                    "<string>",
+                    opts,
+                    module.as_deref(),
+                    &[],
+                )
+                .map_err(|err| err.into_pyexception(vm, Some(source)))?
             }
             #[cfg(not(feature = "rustpython-compiler"))]
             Either::B(_) => return Err(vm.new_type_error(CODEGEN_NOT_SUPPORTED)),
@@ -673,6 +720,18 @@ mod builtins {
             return Err(vm.new_type_error(format!(
                 "code object passed to {func}() may not contain free variables"
             )));
+        }
+
+        // run_eval_code_obj: set globals['__builtins__'] if it doesn't exist
+        if from_string
+            && scope
+                .globals
+                .inner_getitem_opt(identifier!(vm, __builtins__), vm)?
+                .is_none()
+        {
+            scope
+                .globals
+                .set_item(identifier!(vm, __builtins__), vm.builtins.dict().into(), vm)?;
         }
 
         // Run the code:
@@ -691,7 +750,7 @@ mod builtins {
     struct InputArgs {
         // Missing means an empty prompt.
         #[pyarg(positional, optional, py_default = "''")]
-        prompt: OptionalArg<PyStrRef>,
+        prompt: OptionalArg<PyObjectRef>,
     }
 
     #[pyfunction]
@@ -721,7 +780,7 @@ mod builtins {
     }
 
     #[pyfunction]
-    fn globals(vm: &VirtualMachine) -> PyDictRef {
+    fn globals(vm: &VirtualMachine) -> PyRef<PyAnyDict> {
         vm.current_globals()
     }
 
@@ -741,28 +800,41 @@ mod builtins {
         obj.hash(vm)
     }
 
-    #[pyfunction]
-    fn breakpoint(
-        args: PosArgs,
-        kws: KwArgs<PyObjectRef, NameKws>,
-        vm: &VirtualMachine,
-    ) -> PyResult {
-        let args = FuncArgs {
-            args: args.into_vec(),
-            kwargs: kws.into_default(),
-        };
-        match vm
-            .sys_module
-            .get_attr(vm.ctx.intern_str("breakpointhook"), vm)
-        {
-            Ok(hook) => hook.as_ref().call(args, vm),
-            Err(_) => Err(vm.new_runtime_error("lost sys.breakpointhook")),
+    // Only the displayed keyword collector name differs from FuncArgs. Keep
+    // its move-only conversion and binding metadata unchanged.
+    struct BreakpointArgs(FuncArgs);
+
+    impl FromArgs for BreakpointArgs {
+        const PARAMS: Option<&'static [Param]> =
+            Some(&[Param::var_positional("args"), Param::var_keyword("kws")]);
+        const BINDING_PARAMS: Option<&'static [Param]> = FuncArgs::BINDING_PARAMS;
+
+        fn from_args(vm: &VirtualMachine, args: &mut FuncArgs) -> Result<Self, ArgumentError> {
+            FuncArgs::from_args(vm, args).map(Self)
         }
     }
 
     #[pyfunction]
-    fn hex(number: ArgIndex) -> String {
-        let number = number.into_int_ref();
+    fn breakpoint(BreakpointArgs(args): BreakpointArgs, vm: &VirtualMachine) -> PyResult {
+        // PySys_GetAttr reads the dictionary, bypassing module attribute hooks.
+        // A present None is still selected and audited before the call fails.
+        let hook = vm
+            .sys_module
+            .dict()
+            .get_item_opt("breakpointhook", vm)?
+            .ok_or_else(|| vm.new_runtime_error("lost sys.breakpointhook"))?;
+        vm.audit("builtins.breakpoint", || (hook.clone(),))?;
+
+        // Audit callbacks can replace sys.breakpointhook. Invoke the selected
+        // hook, retaining the original arguments until that hook is released.
+        // Scope cleanup drops the later hook binding before the retained args.
+        let (_retained_args, hook) = (args.clone(), hook);
+        hook.call(args, vm)
+    }
+
+    #[pyfunction]
+    fn hex(integer: ArgIndex) -> String {
+        let number = integer.into_int_ref();
         let n = number.as_bigint();
         format!("{n:#x}")
     }
@@ -777,29 +849,52 @@ mod builtins {
         let prompt = args.prompt;
         use std::io::IsTerminal;
 
-        let stdin = sys::get_stdin(vm)?;
-        let stdout = sys::get_stdout(vm)?;
-        let stderr = sys::get_stderr(vm)?;
+        // PySys_GetAttr bypasses a sys module subclass's attribute hooks.
+        // Keep all three selected streams alive across the callbacks below.
+        let get_stream = |name| {
+            vm.sys_module
+                .dict()
+                .get_item_opt(name, vm)?
+                .filter(|stream| !vm.is_none(stream))
+                .ok_or_else(|| vm.new_runtime_error(format!("lost sys.{name}")))
+        };
+        let stdin = get_stream("stdin")?;
+        let stdout = get_stream("stdout")?;
+        let stderr = get_stream("stderr")?;
+
+        vm.audit("builtins.input", || {
+            (match &prompt {
+                OptionalArg::Present(prompt) => prompt.clone(),
+                OptionalArg::Missing => vm.ctx.none(),
+            },)
+        })?;
 
         let _ = vm.call_method(&stderr, "flush", ());
 
-        let fd_matches = |obj, expected| {
-            vm.call_method(obj, "fileno", ())
-                .and_then(|o| i64::try_from_object(vm, o))
-                .is_ok_and(|fd| fd == expected)
+        let fd_matches = |obj, expected| -> PyResult<bool> {
+            // A failed fileno call selects the fallback, but conversion errors
+            // from a successfully returned descriptor must propagate.
+            let Ok(fileno) = vm.call_method(obj, "fileno", ()) else {
+                return Ok(false);
+            };
+            let index = fileno.try_index(vm)?;
+            let fd = core::ffi::c_long::try_from(index.as_bigint())
+                .map_err(|_| vm.new_overflow_error("Python int too large to convert to C long"))?;
+            Ok(fd == expected)
         };
 
-        let tty = fd_matches(&stdin, 0)
-            && fd_matches(&stdout, 1)
+        let tty = fd_matches(&stdin, 0)?
             && std::io::stdin().is_terminal()
+            && fd_matches(&stdout, 1)?
             && std::io::stdout().is_terminal();
 
         // Encode the prompt with stdout's encoding and reject embedded NULs
         // (`strlen` on the encoded bytes).
-        if tty && let OptionalArg::Present(prompt) = &prompt {
+        let tty_prompt = if tty && let OptionalArg::Present(prompt) = &prompt {
             let _ = vm.call_method(&stdout, "flush", ());
             let encoding = stdout.get_attr("encoding", vm)?;
             let errors = stdout.get_attr("errors", vm)?;
+            let prompt = prompt.str(vm)?;
             if !vm.is_none(&encoding) {
                 let encoded = vm.call_method(prompt.as_object(), "encode", (encoding, errors))?;
                 let bytes = encoded
@@ -811,21 +906,30 @@ mod builtins {
                     ));
                 }
             }
-        }
+            Some(prompt)
+        } else {
+            None
+        };
 
         // rustyline is the interactive tty reader. Skip it in a PTY child
         // (`pty.fork` + `setsid`): raw mode hangs there.
-        let prompt_str = match &prompt {
-            OptionalArg::Present(s) => s.to_str(),
-            OptionalArg::Missing => Some(""),
+        let prompt_str = match &tty_prompt {
+            Some(s) => s.to_str(),
+            None => Some(""),
         };
         let use_rustyline = tty && !is_pty_child() && prompt_str.is_some();
 
         if use_rustyline {
             let prompt = prompt_str.unwrap();
-            let mut readline = Readline::new(());
-            match readline.readline(prompt) {
-                ReadlineResult::Line(s) => Ok(vm.ctx.new_str(s).into()),
+            let result = vm
+                .allow_threads(|| crate::readline::input_readline(prompt))
+                .map_err(|_| vm.new_runtime_error("can't re-enter readline"))?;
+            match result {
+                ReadlineResult::Line(s) => {
+                    let result = vm.ctx.new_str(s);
+                    vm.audit("builtins.input/result", || (result.clone(),))?;
+                    Ok(result.into())
+                }
                 ReadlineResult::Eof => {
                     Err(vm.new_exception_empty(vm.ctx.exceptions.eof_error.to_owned()))
                 }
@@ -838,8 +942,12 @@ mod builtins {
                 ReadlineResult::Other(e) => Err(vm.new_runtime_error(e.to_string())),
             }
         } else {
-            if let OptionalArg::Present(prompt) = prompt {
-                vm.call_method(&stdout, "write", (prompt,))?;
+            if let Some(prompt) = &tty_prompt {
+                // The TTY guard may still select the stream fallback. Reuse
+                // the already converted prompt rather than calling str twice.
+                vm.call_method(&stdout, "write", (prompt.clone(),))?;
+            } else if let OptionalArg::Present(prompt) = &prompt {
+                py_io::file_write_object(&stdout, prompt, vm)?;
             }
             let _ = vm.call_method(&stdout, "flush", ());
             py_io::file_readline(&stdin, None, vm)
@@ -901,23 +1009,23 @@ mod builtins {
 
     #[pyfunction]
     fn anext(
-        aiter: PyObjectRef,
-        default_value: OptionalArg<PyObjectRef>,
+        async_iterator: PyObjectRef,
+        default: OptionalArg<PyObjectRef>,
         vm: &VirtualMachine,
     ) -> PyResult {
         use crate::builtins::asyncgenerator::PyAnextAwaitable;
 
         // Check if object is an async iterator (has __anext__ method)
-        if !aiter.class().has_attr(identifier!(vm, __anext__)) {
+        if !async_iterator.class().has_attr(identifier!(vm, __anext__)) {
             return Err(vm.new_type_error(format!(
                 "'{}' object is not an async iterator",
-                aiter.class().name()
+                async_iterator.class().name()
             )));
         }
 
-        let awaitable = vm.call_method(&aiter, "__anext__", ())?;
+        let awaitable = vm.call_method(&async_iterator, "__anext__", ())?;
 
-        if let OptionalArg::Present(default) = default_value {
+        if let OptionalArg::Present(default) = default {
             Ok(PyAnextAwaitable::new(awaitable, default)
                 .into_ref(&vm.ctx)
                 .into())
@@ -936,8 +1044,32 @@ mod builtins {
         vm.current_locals()
     }
 
+    enum MinMaxCandidates<'a> {
+        Positional(core::slice::Iter<'a, PyObjectRef>),
+        Iterable(PyIter),
+    }
+
+    impl MinMaxCandidates<'_> {
+        fn next(&mut self, vm: &VirtualMachine) -> PyResult<Option<PyObjectRef>> {
+            match self {
+                Self::Positional(args) => Ok(args.next().cloned()),
+                Self::Iterable(iter) => match iter.next(vm)? {
+                    PyIterReturn::Return(item) => Ok(Some(item)),
+                    PyIterReturn::StopIteration(_) => Ok(None),
+                },
+            }
+        }
+    }
+
+    // Field order is also release order: replacing the incumbent or unwinding
+    // an error must release its key before its item.
+    struct MinMaxBest {
+        key: PyObjectRef,
+        item: PyObjectRef,
+    }
+
     fn min_or_max(
-        mut args: FuncArgs,
+        args: &FuncArgs,
         vm: &VirtualMachine,
         func_name: &'static str,
         op: PyComparisonOp,
@@ -947,63 +1079,67 @@ mod builtins {
             return Err(vm.new_arity_type_error(func_name, 1..=usize::MAX, 0));
         }
 
-        let default = args.take_keyword("default");
-        let key_func = args.take_keyword("key");
-
-        if let Some(err) = args.check_kwargs_empty_for(vm, func_name) {
-            return Err(err);
+        let options = ArgSpec {
+            fname: func_name,
+            keywords: &["key", "default"],
+            required: 0,
+            max_positional: 0,
         }
+        .parse_keywords(&args.kwargs, vm)?;
+        let default = options[1].as_ref();
 
-        let candidates = if args.args.len() > 1 {
+        let mut candidates = if args.args.len() > 1 {
             if default.is_some() {
                 return Err(vm.new_type_error(format!(
                     "Cannot specify a default for {func_name}() with multiple positional arguments"
                 )));
             }
-            args.args
+            // Keep the caller's slots alive, cloning only the current item.
+            MinMaxCandidates::Positional(args.args.iter())
         } else {
-            args.args[0].try_to_value(vm)?
+            MinMaxCandidates::Iterable(args.args[0].get_iter(vm)?)
         };
+        let key_func = options[0].as_ref().filter(|f| !vm.is_none(f));
 
-        let mut candidates_iter = candidates.into_iter();
-        let mut x = match candidates_iter.next() {
-            Some(x) => x,
-            None => {
-                return default.ok_or_else(|| {
-                    vm.new_value_error(format!("{func_name}() iterable argument is empty"))
-                });
-            }
-        };
-
-        let key_func = key_func.filter(|f| !vm.is_none(f));
-        if let Some(ref key_func) = key_func {
-            let mut x_key = key_func.call((x.clone(),), vm)?;
-            for y in candidates_iter {
-                let y_key = key_func.call((y.clone(),), vm)?;
-                if y_key.rich_compare_bool(&x_key, op, vm)? {
-                    x = y;
-                    x_key = y_key;
-                }
-            }
-        } else {
-            for y in candidates_iter {
-                if y.rich_compare_bool(&x, op, vm)? {
-                    x = y;
-                }
+        // Declare the incumbent after the iterator so error unwinding releases
+        // its key and item before releasing the iterator.
+        let mut best: Option<MinMaxBest> = None;
+        while let Some(item) = candidates.next(vm)? {
+            // No later item is requested until this key and comparison finish.
+            // A key failure releases item before best; a comparison failure
+            // releases key, item, best's key and item, then the iterator.
+            let key = match key_func {
+                Some(key_func) => key_func.call((item.clone(),), vm)?,
+                None => item.clone(),
+            };
+            let replace = match &best {
+                Some(best) => key.rich_compare_bool(&best.key, op, vm)?,
+                None => true,
+            };
+            if replace {
+                best = Some(MinMaxBest { key, item });
+            } else {
+                // Rejected candidates have the opposite release order.
+                drop(item);
             }
         }
 
-        Ok(x)
+        match best {
+            Some(MinMaxBest { key: _key, item }) => Ok(item),
+            None => default.cloned().ok_or_else(|| {
+                vm.new_value_error(format!("{func_name}() iterable argument is empty"))
+            }),
+        }
     }
 
     #[pyfunction]
     fn max(args: FuncArgs, vm: &VirtualMachine) -> PyResult {
-        min_or_max(args, vm, "max", PyComparisonOp::Gt)
+        min_or_max(&args, vm, "max", PyComparisonOp::Gt)
     }
 
     #[pyfunction]
     fn min(args: FuncArgs, vm: &VirtualMachine) -> PyResult {
-        min_or_max(args, vm, "min", PyComparisonOp::Lt)
+        min_or_max(&args, vm, "min", PyComparisonOp::Lt)
     }
 
     #[pyfunction]
@@ -1029,8 +1165,8 @@ mod builtins {
     }
 
     #[pyfunction]
-    fn oct(number: ArgIndex, vm: &VirtualMachine) -> PyObjectRef {
-        let number = number.into_int_ref();
+    fn oct(integer: ArgIndex, vm: &VirtualMachine) -> PyObjectRef {
+        let number = integer.into_int_ref();
         let n = number.as_bigint();
         let s = if n.is_negative() {
             format!("-0o{:o}", n.abs())
@@ -1077,8 +1213,8 @@ mod builtins {
     struct PowArgs {
         base: PyObjectRef,
         exp: PyObjectRef,
-        #[pyarg(any, optional, name = "mod")]
-        modulus: Option<PyObjectRef>,
+        #[pyarg(any, optional)]
+        r#mod: Option<PyObjectRef>,
     }
 
     #[pyfunction]
@@ -1086,7 +1222,7 @@ mod builtins {
         let PowArgs {
             base: x,
             exp: y,
-            modulus,
+            r#mod: modulus,
         } = args;
         let modulus = modulus
             .as_deref()
@@ -1104,41 +1240,79 @@ mod builtins {
     pub struct PrintOptions {
         // None means a space; the string is filled in when printing.
         #[pyarg(named, default, py_default = "' '")]
-        sep: Option<PyStrRef>,
+        sep: Option<PyObjectRef>,
         // None means a newline; the string is filled in when printing.
         #[pyarg(named, default, py_default = "'\\n'")]
-        end: Option<PyStrRef>,
+        end: Option<PyObjectRef>,
         #[pyarg(named, optional)]
         file: Option<PyObjectRef>,
-        #[pyarg(named, default = ArgIntoBool::FALSE)]
-        flush: ArgIntoBool,
+        #[pyarg(named, default, py_default = "False")]
+        flush: Option<PyObjectRef>,
     }
 
     #[pyfunction]
-    pub fn print(objects: PosArgs, options: PrintOptions, vm: &VirtualMachine) -> PyResult<()> {
-        let file = match options.file {
-            Some(f) => f,
-            None => sys::get_stdout(vm)?,
+    pub fn print(
+        objects: PosArgs<PyObjectRef, NameObjects>,
+        options: PrintOptions,
+        vm: &VirtualMachine,
+    ) -> PyResult<()> {
+        // Bind raw controls first, so unknown keywords fail before callbacks.
+        // Keep their owners until all writes and the final flush have finished.
+        let flush = options
+            .flush
+            .as_ref()
+            .map(|flush| flush.try_to_bool(vm))
+            .transpose()?
+            .unwrap_or(false);
+        let file = match &options.file {
+            Some(f) => f.clone(),
+            None => vm
+                .sys_module
+                .dict()
+                .get_item_opt("stdout", vm)?
+                .ok_or_else(|| vm.new_runtime_error("lost sys.stdout"))?,
         };
-        let write = |obj: PyStrRef| vm.call_method(&file, "write", (obj,));
-
-        let sep = options.sep.unwrap_or_else(|| vm.ctx.new_str(" "));
-
-        let mut first = true;
-        for object in objects {
-            if first {
-                first = false;
-            } else {
-                write(sep.clone())?;
-            }
-
-            write(object.str(vm)?)?;
+        // stdout can be None when the process has no connected output stream.
+        if vm.is_none(&file) {
+            return Ok(());
         }
 
-        let end = options.end.unwrap_or_else(|| vm.ctx.new_str("\n"));
-        write(end)?;
+        for (name, value) in [("sep", &options.sep), ("end", &options.end)] {
+            if let Some(value) = value
+                && value.downcast_ref::<PyStr>().is_none()
+            {
+                return Err(vm.new_type_error(format!(
+                    "{name} must be None or a string, not {}",
+                    value.class().slot_name(),
+                )));
+            }
+        }
 
-        if options.flush.into() {
+        let default_sep;
+        let sep = match options.sep.as_deref() {
+            Some(sep) => sep,
+            None => {
+                default_sep = vm.ctx.new_str(" ");
+                default_sep.as_object()
+            }
+        };
+        let default_end;
+        let end = match options.end.as_deref() {
+            Some(end) => end,
+            None => {
+                default_end = vm.ctx.new_str("\n");
+                default_end.as_object()
+            }
+        };
+        for (i, object) in objects.iter().enumerate() {
+            if i > 0 {
+                py_io::file_write_object(&file, sep, vm)?;
+            }
+            py_io::file_write_object(&file, object, vm)?;
+        }
+        py_io::file_write_object(&file, end, vm)?;
+
+        if flush {
             vm.call_method(&file, "flush", ())?;
         }
 
@@ -1148,22 +1322,6 @@ mod builtins {
     #[pyfunction]
     fn repr(obj: PyObjectRef, vm: &VirtualMachine) -> PyResult<PyStrRef> {
         obj.repr(vm)
-    }
-
-    #[pyfunction]
-    pub fn reversed(sequence: PyObjectRef, vm: &VirtualMachine) -> PyResult {
-        if let Some(reversed_method) =
-            vm.get_method(sequence.clone(), identifier!(vm, __reversed__))
-        {
-            reversed_method?.call((), vm)
-        } else {
-            vm.get_method_or_type_error(sequence.clone(), identifier!(vm, __getitem__), || {
-                "argument to reversed() must be a sequence".to_owned()
-            })?;
-            let len = sequence.length(vm)?;
-            let obj_iterator = PyReverseSequenceIterator::new(sequence, len);
-            Ok(obj_iterator.into_pyobject(vm))
-        }
     }
 
     #[derive(FromArgs)]
@@ -1226,7 +1384,7 @@ mod builtins {
     #[derive(FromArgs)]
     pub(super) struct SumArgs {
         #[pyarg(positional)]
-        iterable: ArgIterable,
+        iterable: PyObjectRef,
         // The int object needs the VM, so the default is not a literal.
         #[pyarg(any, default = 0)]
         start: PyObjectRef,
@@ -1234,7 +1392,11 @@ mod builtins {
 
     #[pyfunction]
     fn sum(SumArgs { iterable, start }: SumArgs, vm: &VirtualMachine) -> PyResult {
-        let mut sum = start;
+        // Acquire and validate the iterator before rejecting a start type.
+        let items = iterable.get_iter(vm)?.into_iter::<PyObjectRef>(vm);
+        // Keep the original argument alive independently of the accumulator.
+        // Declaring the accumulator last also releases it before the iterator.
+        let (_start, mut items, mut sum) = (start.clone(), items, start);
 
         match_class!(match sum {
             PyStr =>
@@ -1248,10 +1410,122 @@ mod builtins {
             _ => (),
         });
 
-        for item in iterable.iter(vm)? {
-            sum = vm._add(&sum, &*item?)?;
+        // Fast paths after CPython's builtin_sum_impl: an exact int accumulator
+        // hands over to the float one, which hands over to the complex one.
+        if let Some(mut total) = sum
+            .downcast_ref_if_exact::<PyInt>(vm)
+            .and_then(|int| int.as_bigint().to_isize())
+        {
+            let rest = loop {
+                let Some(item) = items.next().transpose()? else {
+                    break None;
+                };
+                let class = item.class();
+                if (class.is(vm.ctx.types.int_type) || class.is(vm.ctx.types.bool_type))
+                    && let Some(next) = item
+                        .downcast_ref::<PyInt>()
+                        .and_then(|int| int.as_bigint().to_isize())
+                        .and_then(|x| total.checked_add(x))
+                {
+                    total = next;
+                    continue;
+                }
+                break Some(item);
+            };
+            let total = vm.ctx.new_int(total);
+            let Some(item) = rest else {
+                return Ok(total.into());
+            };
+            sum = vm._add(total.as_object(), &item)?;
+        }
+
+        if let Some(float) = sum.downcast_ref_if_exact::<PyFloat>(vm) {
+            let mut re = CompensatedSum::new(float.to_f64());
+            let rest = loop {
+                let Some(item) = items.next().transpose()? else {
+                    break None;
+                };
+                if let Some(x) = item.downcast_ref_if_exact::<PyFloat>(vm) {
+                    re.add(x.to_f64());
+                } else if let Some(x) = item.downcast_ref::<PyInt>() {
+                    re.add(try_bigint_to_f64(x.as_bigint(), vm)?);
+                } else {
+                    break Some(item);
+                }
+            };
+            let total = vm.ctx.new_float(re.total());
+            let Some(item) = rest else {
+                return Ok(total.into());
+            };
+            sum = vm._add(total.as_object(), &item)?;
+        }
+
+        if let Some(complex) = sum.downcast_ref_if_exact::<PyComplex>(vm) {
+            let z = complex.to_complex();
+            let (mut re, mut im) = (CompensatedSum::new(z.re), CompensatedSum::new(z.im));
+            let rest = loop {
+                let Some(item) = items.next().transpose()? else {
+                    break None;
+                };
+                if let Some(x) = item.downcast_ref_if_exact::<PyComplex>(vm) {
+                    let z = x.to_complex();
+                    re.add(z.re);
+                    im.add(z.im);
+                } else if let Some(x) = item.downcast_ref::<PyInt>() {
+                    re.add(try_bigint_to_f64(x.as_bigint(), vm)?);
+                } else if let Some(x) = item.downcast_ref::<PyFloat>() {
+                    re.add(x.to_f64());
+                } else {
+                    break Some(item);
+                }
+            };
+            let total = vm.ctx.new_complex(Complex64::new(re.total(), im.total()));
+            let Some(item) = rest else {
+                return Ok(total.into());
+            };
+            sum = vm._add(total.as_object(), &item)?;
+        }
+
+        for item in items.by_ref() {
+            let item = item?;
+            let result = vm._add(&sum, &item);
+            // On both success and failure, release the old total before the
+            // item, and only then propagate an addition error to the iterator.
+            drop(sum);
+            sum = result?;
         }
         Ok(sum)
+    }
+
+    /// Compensated summation, as in CPython's `CompensatedSum`.
+    struct CompensatedSum {
+        hi: f64,
+        lo: f64,
+    }
+
+    impl CompensatedSum {
+        fn new(x: f64) -> Self {
+            Self { hi: x, lo: 0.0 }
+        }
+
+        fn add(&mut self, x: f64) {
+            let t = self.hi + x;
+            self.lo += if self.hi.abs() >= x.abs() {
+                (self.hi - t) + x
+            } else {
+                (x - t) + self.hi
+            };
+            self.hi = t;
+        }
+
+        fn total(&self) -> f64 {
+            // Keep a negative zero's sign, and do not turn an infinite sum into nan.
+            if self.lo != 0.0 && self.lo.is_finite() {
+                self.hi + self.lo
+            } else {
+                self.hi
+            }
+        }
     }
 
     #[derive(FromArgs)]
@@ -1287,11 +1561,58 @@ mod builtins {
         )
     }
 
+    #[derive(FromArgs)]
+    struct LazyImportArgs {
+        #[pyarg(any)]
+        name: PyObjectRef,
+        #[pyarg(any, optional, py_default = "None")]
+        globals: OptionalArg<PyObjectRef>,
+        #[pyarg(any, optional)]
+        locals: Option<PyObjectRef>,
+        #[pyarg(any, default, py_default = "()")]
+        fromlist: Option<PyObjectRef>,
+        #[pyarg(any, default)]
+        level: i32,
+    }
+
+    #[pyfunction]
+    fn __lazy_import__(args: LazyImportArgs, vm: &VirtualMachine) -> PyResult {
+        let globals = args
+            .globals
+            .into_option()
+            .or_else(|| crate::frame::current_globals().map(Into::into))
+            .ok_or_else(|| {
+                vm.new_type_error("__lazy_import__() missing globals when called without a frame")
+            })?;
+        let globals_dict = globals
+            .downcast_ref::<crate::builtins::PyDict>()
+            .ok_or_else(|| {
+                vm.new_type_error(format!(
+                    "expect dict for globals, got {}",
+                    globals.class().name()
+                ))
+            })?;
+        let builtins = globals_dict
+            .inner_getitem_opt(identifier!(vm, __builtins__), vm)?
+            .ok_or_else(|| vm.new_value_error("unable to get builtins for lazy import"))?;
+        let builtins = if let Some(module) = builtins.downcast_ref::<crate::builtins::PyModule>() {
+            module.dict().into()
+        } else {
+            builtins
+        };
+        let name = args
+            .name
+            .downcast_ref::<PyStr>()
+            .ok_or_else(|| vm.new_type_error("module name must be a string"))?;
+        let _ = args.locals;
+        crate::lazy_import::create(name, &globals, args.fromlist, args.level, builtins, vm)
+    }
+
     #[pyfunction]
     fn vars(obj: OptionalArg, vm: &VirtualMachine) -> PyResult {
         if let OptionalArg::Present(obj) = obj {
-            obj.get_attr(identifier!(vm, __dict__), vm)
-                .map_err(|_| vm.new_type_error("vars() argument must have __dict__ attribute"))
+            vm.get_attribute_opt(&obj, identifier!(vm, __dict__))?
+                .ok_or_else(|| vm.new_type_error("vars() argument must have __dict__ attribute"))
         } else {
             Ok(vm.current_locals()?.into())
         }
@@ -1489,7 +1810,9 @@ pub fn init_module(vm: &VirtualMachine, module: &Py<PyModule>) {
         "complex" => ctx.types.complex_type.to_owned(),
         "dict" => ctx.types.dict_type.to_owned(),
         "enumerate" => ctx.types.enumerate_type.to_owned(),
+        "reversed" => ctx.types.reverse_iter_type.to_owned(),
         "float" => ctx.types.float_type.to_owned(),
+        "frozendict" => ctx.types.frozendict_type.to_owned(),
         "frozenset" => ctx.types.frozenset_type.to_owned(),
         "filter" => ctx.types.filter_type.to_owned(),
         "int" => ctx.types.int_type.to_owned(),
@@ -1536,6 +1859,7 @@ pub fn init_module(vm: &VirtualMachine, module: &Py<PyModule>) {
         "BufferError" => ctx.exceptions.buffer_error.to_owned(),
         "EOFError" => ctx.exceptions.eof_error.to_owned(),
         "ImportError" => ctx.exceptions.import_error.to_owned(),
+        "ImportCycleError" => ctx.exceptions.import_cycle_error.to_owned(),
         "ModuleNotFoundError" => ctx.exceptions.module_not_found_error.to_owned(),
         "LookupError" => ctx.exceptions.lookup_error.to_owned(),
         "IndexError" => ctx.exceptions.index_error.to_owned(),

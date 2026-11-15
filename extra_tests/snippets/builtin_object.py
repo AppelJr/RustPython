@@ -193,3 +193,61 @@ with assert_raises(TypeError):
     raw_instance.value
 RawGetDescriptor.__get__ = lambda self, instance, owner: (self, instance, owner)
 assert raw_instance.value == (raw_descriptor, raw_instance, RawGetOwner)
+
+
+# object.__getstate__ reads names from a cached __slotnames__ list
+class NonStrSlotName:
+    __slotnames__ = [1]
+
+
+with assert_raises(TypeError) as caught:
+    NonStrSlotName().__getstate__()
+assert str(caught.exception) == "attribute name must be string, not 'int'"
+
+
+class GrowingSlotNames:
+    __slotnames__ = ["a", "b"]
+
+    def __getattr__(self, name):
+        if name == "a":
+            GrowingSlotNames.__slotnames__.append("c")
+            return 1
+        raise AttributeError(name)
+
+
+with assert_raises(RuntimeError):
+    GrowingSlotNames().__getstate__()
+
+
+class RaisingSlot:
+    __slotnames__ = ["x"]
+
+    def __getattr__(self, name):
+        raise ValueError("boom")
+
+
+with assert_raises(ValueError):
+    RaisingSlot().__getstate__()
+
+
+class MissingSlot:
+    __slotnames__ = ["x", "y"]
+    y = 2
+
+
+assert MissingSlot().__getstate__() == (None, {"y": 2})
+
+
+# deleting __getattr__ from a base must not drop a subclass's __getattribute__
+class _GABase:
+    pass
+
+
+class _GAProxy(_GABase):
+    def __getattribute__(self, name):
+        return "hooked"
+
+
+_GABase.__getattr__ = lambda self, name: "fallback"
+del _GABase.__getattr__
+assert _GAProxy().x == "hooked"

@@ -3,7 +3,7 @@
 //! The internal doc is `name(params)\n--\n\ndoc`, built in a const context from
 //! [`FromArgs`] metadata. Nothing here allocates.
 
-use super::argument::FromArgs;
+use super::argument::{ArgsMetadata, FromArgs};
 
 #[derive(Clone, Copy, Debug)]
 pub enum ParamKind {
@@ -13,7 +13,8 @@ pub enum ParamKind {
     VarPositional,
     VarKeyword,
     /// Parameters contributed by a nested [`FromArgs`] type.
-    /// `None` contributes nothing.
+    /// `None` contributes nothing to display signatures. In binding metadata,
+    /// it explicitly delegates validation to a custom parser.
     Flatten(Option<&'static [Param]>),
 }
 
@@ -104,21 +105,35 @@ impl Param {
 pub struct SigArg {
     pub name: &'static str,
     pub params: Option<&'static [Param]>,
+    /// Actual accepted arguments, independent of the displayed signature.
+    /// `None` leaves dispatch permissive so a custom parser owns validation.
+    pub binding_params: Option<&'static [Param]>,
+    /// Force `_PyArg_UnpackKeywords` dispatch even for positional-only signatures.
+    pub force_unpack_keywords: bool,
 }
+
+const SCALAR_PARAMS: &[Param] = &[Param::positional_only("")];
 
 impl SigArg {
     #[must_use]
-    pub const fn from_arg<T: FromArgs>(name: &'static str) -> Self {
+    pub const fn from_arg<T: ArgsMetadata>(name: &'static str) -> Self {
         Self {
             name,
-            params: T::PARAMS,
+            params: T::DISPLAY_PARAMS,
+            binding_params: T::CLINIC_PARAMS,
+            force_unpack_keywords: T::UNPACK_KEYWORDS,
         }
     }
 
     /// `$self` / `$type` receiver marker. Renders as one positional-only parameter.
     #[must_use]
     pub const fn marker(name: &'static str) -> Self {
-        Self { name, params: None }
+        Self {
+            name,
+            params: None,
+            binding_params: Some(SCALAR_PARAMS),
+            force_unpack_keywords: false,
+        }
     }
 
     /// Parameters supplied by the argument a method binds as its receiver.
@@ -131,13 +146,65 @@ impl SigArg {
                 Some(ps) => ps,
                 None => &[],
             }),
+            binding_params: T::BINDING_PARAMS,
+            force_unpack_keywords: T::FORCE_UNPACK_KEYWORDS,
         }
     }
 }
 
+// CPython Objects/typeobject.c::signature_from_flags supplies these when a
+// METH_NOARGS/METH_O function has no Clinic internal-doc signature. This is a
+// display-only opt-in: module ownership and call dispatch remain unchanged.
+#[must_use]
+pub const fn signature_from_flags(args: &[SigArg]) -> &'static [SigArg] {
+    const EMPTY: &[SigArg] = &[SigArg::marker("$self")];
+    const ONE: &[SigArg] = &[SigArg::marker("$self"), SigArg::marker("object")];
+    let mut display = 0;
+    let mut binding = 0;
+    let mut i = 0;
+    while i < args.len() {
+        display += match args[i].params {
+            None => 1,
+            Some(params) => flags_positional_count(params),
+        };
+        binding += match args[i].binding_params {
+            Some(params) => flags_positional_count(params),
+            None => panic!("signature_from_flags requires known argument binding"),
+        };
+        assert!(
+            !args[i].force_unpack_keywords,
+            "signature_from_flags cannot unpack keywords"
+        );
+        i += 1;
+    }
+    assert!(
+        display == binding && binding <= 1,
+        "signature_from_flags requires zero or one required positional-only argument"
+    );
+    if binding == 0 { EMPTY } else { ONE }
+}
+
+const fn flags_positional_count(params: &[Param]) -> usize {
+    let mut count = 0;
+    let mut i = 0;
+    while i < params.len() {
+        assert!(
+            params[i].default.is_none(),
+            "signature_from_flags cannot have optional arguments"
+        );
+        count += match params[i].kind {
+            ParamKind::PositionalOnly => 1,
+            ParamKind::Flatten(Some(inner)) => flags_positional_count(inner),
+            _ => panic!("signature_from_flags requires known positional-only arguments"),
+        };
+        i += 1;
+    }
+    count
+}
+
 /// Calling-convention bits from each argument's binding metadata.
 ///
-/// Inspect arguments separately: a tuple's `PARAMS` can erase leaf metadata.
+/// Display signatures must not prevent a custom parser from receiving a call.
 /// With `receiver`, the first argument is the bound `$self` / `$type`; it
 /// contributes only the parameters its type supplies.
 /// A keyword-capable parameter uses `FASTCALL | KEYWORDS`.
@@ -148,10 +215,20 @@ pub(crate) const fn native_call_flags(args: &[SigArg], receiver: bool) -> super:
     let mut fixed = 0usize;
     let mut i = 0;
     while i < args.len() {
-        match args[i].params {
+        has_keywords |= args[i].force_unpack_keywords;
+        match args[i].binding_params {
+            Some(params)
+                if receiver
+                    && i == 0
+                    && args[i].params.is_none()
+                    && params.len() == 1
+                    && matches!(params[0].kind, ParamKind::PositionalOnly)
+                    && params[0].default.is_none() => {}
             Some(params) => count_params(params, &mut has_keywords, &mut variable, &mut fixed),
-            None if receiver && i == 0 => {}
-            None => fixed += 1,
+            None => {
+                has_keywords = true;
+                variable = true;
+            }
         }
         i += 1;
     }
@@ -206,7 +283,10 @@ const fn count_param(
             }
         }
         ParamKind::Flatten(Some(inner)) => count_params(inner, has_keywords, variable, fixed),
-        ParamKind::Flatten(None) => {}
+        ParamKind::Flatten(None) => {
+            *has_keywords = true;
+            *variable = true;
+        }
     }
 }
 
@@ -245,6 +325,28 @@ const fn params_representable(params: &[Param]) -> bool {
             && !params_representable(inner)
         {
             return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// True when every parameter is positional-only or `*args`.
+#[must_use]
+pub(crate) const fn params_take_no_keywords(params: &[Param]) -> bool {
+    let mut i = 0;
+    while i < params.len() {
+        match params[i].kind {
+            ParamKind::PositionalOnly | ParamKind::VarPositional => {}
+            ParamKind::Flatten(Some(inner)) => {
+                if !params_take_no_keywords(inner) {
+                    return false;
+                }
+            }
+            ParamKind::Flatten(None)
+            | ParamKind::PositionalOrKeyword
+            | ParamKind::KeywordOnly
+            | ParamKind::VarKeyword => return false,
         }
         i += 1;
     }
@@ -503,16 +605,12 @@ const fn put_exp(buf: &mut [u8], i: usize, exp: i32) -> usize {
         (put_byte(buf, i, b'+'), exp)
     };
     let exp = exp as u32;
-    if exp >= 10 {
-        let i = put_byte(buf, i, b'0' + (exp / 10) as u8);
-        put_byte(buf, i, b'0' + (exp % 10) as u8)
-    } else {
-        let i = put_byte(buf, i, b'0');
-        put_byte(buf, i, b'0' + exp as u8)
-    }
+    let i = if exp < 10 { put_byte(buf, i, b'0') } else { i };
+    put_u128(buf, i, exp as u128)
 }
 
-/// Shortest round-trip decimal, matching `float.__repr__` for finite values.
+/// Decimal rendering using up to 17 significant digits.
+// This normalization-based formatter is not a shortest-round-trip algorithm.
 const fn put_f64(buf: &mut [u8], i: usize, v: f64) -> usize {
     if v.is_nan() {
         return put_str(buf, i, "nan");
@@ -706,7 +804,7 @@ const fn write_args(buf: &mut [u8], mut st: St, args: &[SigArg]) -> St {
 
 #[cfg(test)]
 mod tests {
-    use super::{DefaultRepr, Param, ParamKind, SigArg, St, native_call_flags, write_one};
+    use super::{DefaultRepr, Param, ParamKind, SigArg, St, native_call_flags, put_exp, write_one};
     use crate::function::PyMethodFlags;
 
     fn rendered(default: DefaultRepr) -> String {
@@ -733,6 +831,87 @@ mod tests {
     }
 
     #[test]
+    fn signatures_from_flags_use_noargs_and_o_fallbacks() {
+        const NOARGS: &[SigArg] = super::signature_from_flags(&[]);
+        const NOARGS_N: usize = super::signature_prefix_len("sample", NOARGS);
+        const NOARGS_TEXT: [u8; NOARGS_N] =
+            super::signature_prefix_bytes::<NOARGS_N>("sample", NOARGS);
+        const ONE: &[SigArg] = super::signature_from_flags(&[SigArg::marker("custom_name")]);
+        const ONE_N: usize = super::signature_prefix_len("sample", ONE);
+        const ONE_TEXT: [u8; ONE_N] = super::signature_prefix_bytes::<ONE_N>("sample", ONE);
+        assert_eq!(
+            core::str::from_utf8(&NOARGS_TEXT).unwrap(),
+            "sample($self, /)\n--\n\n"
+        );
+        assert_eq!(
+            core::str::from_utf8(&ONE_TEXT).unwrap(),
+            "sample($self, object, /)\n--\n\n"
+        );
+    }
+
+    #[test]
+    fn signature_from_flags_rejects_other_call_shapes() {
+        const KEYWORD: &[Param] = &[Param::positional_or_keyword("value")];
+        const OPTIONAL: &[Param] = &[Param {
+            name: "value",
+            kind: ParamKind::PositionalOnly,
+            default: Some(DefaultRepr::None),
+        }];
+        const VARARGS: &[Param] = &[Param::var_positional("args")];
+        const UNKNOWN: &[Param] = &[Param::flatten(None)];
+        const POSITIONAL: &[Param] = &[Param::positional_only("value")];
+        for params in [KEYWORD, OPTIONAL, VARARGS, UNKNOWN] {
+            let args = [SigArg {
+                name: "arg",
+                params: Some(params),
+                binding_params: Some(params),
+                force_unpack_keywords: false,
+            }];
+            assert!(std::panic::catch_unwind(|| super::signature_from_flags(&args)).is_err());
+        }
+        assert!(
+            std::panic::catch_unwind(|| super::signature_from_flags(&[
+                SigArg::marker("one"),
+                SigArg::marker("two")
+            ]))
+            .is_err()
+        );
+        let custom = SigArg {
+            name: "arg",
+            params: None,
+            binding_params: None,
+            force_unpack_keywords: false,
+        };
+        assert!(std::panic::catch_unwind(|| super::signature_from_flags(&[custom])).is_err());
+        let mismatch = SigArg {
+            name: "arg",
+            params: Some(&[]),
+            binding_params: Some(POSITIONAL),
+            force_unpack_keywords: false,
+        };
+        assert!(std::panic::catch_unwind(|| super::signature_from_flags(&[mismatch])).is_err());
+    }
+
+    #[test]
+    fn exponent_text_keeps_all_digits() {
+        for (exp, expected) in [
+            (0, "e+00"),
+            (9, "e+09"),
+            (-9, "e-09"),
+            (10, "e+10"),
+            (-99, "e-99"),
+            (100, "e+100"),
+            (308, "e+308"),
+            (-324, "e-324"),
+        ] {
+            let mut buf = [0u8; 16];
+            let len = put_exp(&mut buf, 0, exp);
+            assert_eq!(core::str::from_utf8(&buf[..len]).unwrap(), expected);
+            assert_eq!(put_exp(&mut [], 0, exp), len);
+        }
+    }
+
+    #[test]
     fn default_repr_text() {
         assert_eq!(rendered(DefaultRepr::None), "None");
         assert_eq!(rendered(DefaultRepr::Bool(true)), "True");
@@ -754,7 +933,15 @@ mod tests {
     #[test]
     fn native_call_flags_from_params() {
         const fn arg(params: Option<&'static [Param]>) -> SigArg {
-            SigArg { name: "", params }
+            SigArg {
+                name: "",
+                params,
+                binding_params: match params {
+                    Some(params) => Some(params),
+                    None => Some(super::SCALAR_PARAMS),
+                },
+                force_unpack_keywords: false,
+            }
         }
         let keywords = PyMethodFlags::FASTCALL.union(PyMethodFlags::KEYWORDS);
         assert_eq!(native_call_flags(&[], false), PyMethodFlags::NOARGS);
@@ -800,5 +987,61 @@ mod tests {
         )];
         const FLAT: &[Param] = &[Param::flatten(Some(INNER))];
         assert_eq!(native_call_flags(&[arg(Some(FLAT))], false), keywords);
+    }
+
+    #[test]
+    fn unpack_keywords_keeps_the_positional_signature_and_keyword_dispatch() {
+        type Wrapped = crate::function::UnpackKeywords<crate::PyObjectRef>;
+        const ARGS: &[SigArg] = &[
+            SigArg::marker("$self"),
+            SigArg::from_arg::<Wrapped>("callback"),
+        ];
+        const FLAGS: PyMethodFlags = native_call_flags(ARGS, true);
+        assert_eq!(
+            FLAGS,
+            PyMethodFlags::FASTCALL.union(PyMethodFlags::KEYWORDS)
+        );
+        const N: usize = super::signature_prefix_len("example", ARGS);
+        const TEXT: [u8; N] = super::signature_prefix_bytes::<N>("example", ARGS);
+        assert_eq!(&TEXT, b"example($self, callback, /)\n--\n\n");
+    }
+
+    #[test]
+    fn dispatch_uses_binding_overrides_without_changing_display_signatures() {
+        const ARGS: &[SigArg] = &[SigArg {
+            name: "ignored",
+            params: Some(&[]),
+            binding_params: Some(&[Param::var_positional("args"), Param::var_keyword("kwargs")]),
+            force_unpack_keywords: false,
+        }];
+        let keywords = PyMethodFlags::FASTCALL.union(PyMethodFlags::KEYWORDS);
+        assert_eq!(native_call_flags(ARGS, false), keywords);
+        assert_eq!(native_call_flags(ARGS, true), keywords);
+        const N: usize = super::signature_prefix_len("example", ARGS);
+        const TEXT: [u8; N] = super::signature_prefix_bytes::<N>("example", ARGS);
+        assert_eq!(&TEXT, b"example()\n--\n\n");
+    }
+
+    #[test]
+    fn explicit_custom_parsers_receive_keywords_even_when_nested() {
+        const CUSTOM: SigArg = SigArg {
+            name: "custom",
+            params: Some(&[Param::positional_only("display")]),
+            binding_params: None,
+            force_unpack_keywords: false,
+        };
+        const NESTED: SigArg = SigArg {
+            name: "nested",
+            params: Some(&[]),
+            binding_params: Some(&[Param::flatten(None)]),
+            force_unpack_keywords: false,
+        };
+        let keywords = PyMethodFlags::FASTCALL.union(PyMethodFlags::KEYWORDS);
+        assert_eq!(native_call_flags(&[CUSTOM], false), keywords);
+        assert_eq!(
+            native_call_flags(&[SigArg::marker("$self"), CUSTOM], true),
+            keywords,
+        );
+        assert_eq!(native_call_flags(&[NESTED], false), keywords);
     }
 }

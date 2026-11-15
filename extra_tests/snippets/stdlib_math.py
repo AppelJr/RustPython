@@ -7,6 +7,81 @@ NAN = float("nan")
 INF = float("inf")
 NINF = float("-inf")
 
+
+def test_math_315_apis():
+    import math.integer
+    import sys
+
+    import _math_integer
+
+    assert math.integer is _math_integer
+    assert sys.modules["math.integer"] is math.integer
+    assert math.integer.__name__ == "math.integer"
+    for name, args, expected in (
+        ("comb", (5, 2), 10),
+        ("factorial", (5,), 120),
+        ("gcd", (12, 18), 6),
+        ("isqrt", (17,), 4),
+        ("lcm", (4, 6), 12),
+        ("perm", (5, 2), 20),
+    ):
+        function = getattr(math, name)
+        assert function is getattr(math.integer, name)
+        assert function.__module__ == "math.integer"
+        assert function(*args) == expected
+
+    for value in (1.0, -1.0, sys.float_info.min, sys.float_info.max):
+        assert math.isnormal(value) is True
+        assert math.issubnormal(value) is False
+    for value in (sys.float_info.min / 2, -sys.float_info.min / 2):
+        assert math.isnormal(value) is False
+        assert math.issubnormal(value) is True
+    for value in (0.0, -0.0, INF, NINF, NAN):
+        assert math.isnormal(value) is False
+        assert math.issubnormal(value) is False
+    for value in (0.0, 1.0, INF, NAN):
+        assert math.signbit(math.copysign(value, 1.0)) is False
+        assert math.signbit(math.copysign(value, -1.0)) is True
+
+    class FloatArgument:
+        def __float__(self):
+            return -2.0
+
+    class IndexArgument:
+        def __index__(self):
+            return 2
+
+    for function in (math.isnormal, math.issubnormal, math.signbit):
+        assert function(FloatArgument()) == function(-2.0)
+        assert function(IndexArgument()) == function(2.0)
+        assert_raises(TypeError, function, object())
+        assert_raises(TypeError, function, x=1.0)
+        assert_raises(TypeError, function)
+        assert_raises(TypeError, function, 1.0, 2.0)
+
+    for function, expected in ((math.fmax, 2.0), (math.fmin, -2.0)):
+        assert function(-2.0, 2.0) == expected
+        assert function(2.0, -2.0) == expected
+        assert type(function(1, 2)) is float
+        assert function(FloatArgument(), IndexArgument()) == expected
+        assert math.isnan(function(NAN, NAN))
+        for value in (0.0, -0.0, 1.0, -1.0, INF, NINF):
+            for result in (function(NAN, value), function(value, NAN)):
+                assert result == value
+                assert math.signbit(result) == math.signbit(value)
+        assert function(0.0, -0.0) == 0.0
+        assert function(-0.0, 0.0) == 0.0
+        assert_raises(TypeError, function, object(), 1.0)
+        assert_raises(TypeError, function, 1.0, object())
+        assert_raises(TypeError, function, x=1.0, y=2.0)
+        assert_raises(TypeError, function, 1.0)
+        assert_raises(TypeError, function, 1.0, 2.0, 3.0)
+    assert math.fmax(NINF, INF) == INF
+    assert math.fmin(NINF, INF) == NINF
+
+
+test_math_315_apis()
+
 # assert(math.exp(2) == math.exp(2.0))
 # assert(math.exp(True) == math.exp(1.0))
 #
@@ -48,14 +123,12 @@ assert log_conversions == []
 
 class LogFloatOverflow:
     def __float__(self):
+        log_conversions.append("float")
         raise OverflowError("float conversion failed")
 
     def __index__(self):
-        raise AssertionError("must not retry __index__ after __float__ fails")
-
-
-assert_raises(OverflowError, math.log, LogFloatOverflow())
-assert_raises(OverflowError, math.log, 8, LogFloatOverflow())
+        log_conversions.append("index")
+        return 2**2000
 
 
 class LogIndexOnly:
@@ -63,8 +136,61 @@ class LogIndexOnly:
         return 2**2000
 
 
-assert_raises(OverflowError, math.log, LogIndexOnly())
-assert_raises(OverflowError, math.log, 8, LogIndexOnly())
+for logarithm in (math.log, math.log2, math.log10):
+    log_conversions.clear()
+    assert math.isclose(logarithm(LogFloatOverflow()), logarithm(2**2000))
+    assert log_conversions == ["float", "index"]
+    assert math.isclose(logarithm(LogIndexOnly()), logarithm(2**2000))
+
+    for error_type in (TypeError, ValueError, RuntimeError):
+        error = error_type("float conversion failed")
+
+        class FailedFloat(LogFloatOverflow):
+            def __float__(self):
+                raise error
+
+        with assert_raises(error_type) as caught:
+            logarithm(FailedFloat())
+        assert caught.exception is error
+
+    error = RuntimeError("index conversion failed")
+
+    class FailedIndex(LogFloatOverflow):
+        def __index__(self):
+            raise error
+
+    with assert_raises(RuntimeError) as caught:
+        logarithm(FailedIndex())
+    assert caught.exception is error
+
+    class NegativeIndex(LogFloatOverflow):
+        def __index__(self):
+            return -1
+
+    assert_raises(ValueError, logarithm, NegativeIndex())
+
+    class InvalidIndex(LogFloatOverflow):
+        def __index__(self):
+            return 1.0
+
+    assert_raises(TypeError, logarithm, InvalidIndex())
+
+    class NoIndex:
+        __float__ = LogFloatOverflow.__float__
+
+    assert_raises(OverflowError, logarithm, NoIndex())
+
+    class SuccessfulFloat:
+        def __float__(self):
+            return 8.0
+
+        def __index__(self):
+            raise AssertionError("successful float conversion must not retry index")
+
+    assert logarithm(SuccessfulFloat()) == logarithm(8.0)
+
+assert math.isclose(math.log(8, LogFloatOverflow()), 3 / 2000)
+assert math.isclose(math.log(8, LogIndexOnly()), 3 / 2000)
 
 
 class LogInt(int):
@@ -415,3 +541,33 @@ assert_raises(
 assert math.perm(5) == math.perm(5, None) == 120
 assert math.perm(2**64, 0) == 1
 assert math.comb(2**64, 2**64 - 1) == 2**64
+
+
+class LdexpFloat:
+    def __float__(self):
+        return 1.5
+
+
+class LdexpIndex:
+    def __index__(self):
+        return 3
+
+
+class LdexpRaisingFloat:
+    def __float__(self):
+        raise RuntimeError
+
+
+assert math.ldexp(LdexpFloat(), 1) == 3.0
+assert math.ldexp(LdexpIndex(), 1) == 6.0
+assert_raises(RuntimeError, math.ldexp, LdexpRaisingFloat(), 1)
+assert_raises(OverflowError, math.ldexp, 10**400, 1)
+
+
+class FloatSubclass(float):
+    def __float__(self):
+        return 9.0
+
+
+assert math.sqrt(FloatSubclass(4.0)) == 2.0
+assert math.ldexp(FloatSubclass(1.0), 1) == 2.0

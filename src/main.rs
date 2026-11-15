@@ -4,12 +4,12 @@ use rustpython::{InterpreterBuilder, InterpreterBuilderExt};
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-#[must_use]
 pub fn main() -> std::process::ExitCode {
     let mut config = InterpreterBuilder::new();
     #[cfg(feature = "stdlib")]
     {
         config = config.init_stdlib();
     }
-    rustpython::run(config)
+    // SAFETY: the executable has not started threads or initialized the VM.
+    unsafe { rustpython::run_with_locale(config) }
 }

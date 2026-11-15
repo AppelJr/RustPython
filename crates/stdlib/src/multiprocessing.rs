@@ -115,15 +115,15 @@ mod _multiprocessing {
 
     #[derive(FromArgs)]
     struct SemLockNewArgs {
-        #[pyarg(positional)]
+        #[pyarg(any)]
         kind: i32,
-        #[pyarg(positional)]
+        #[pyarg(any)]
         value: i32,
-        #[pyarg(positional)]
+        #[pyarg(any)]
         maxvalue: i32,
-        #[pyarg(positional)]
+        #[pyarg(any)]
         name: String,
-        #[pyarg(positional)]
+        #[pyarg(any)]
         unlink: bool,
     }
 
@@ -266,8 +266,8 @@ mod _multiprocessing {
             Ok(())
         }
 
-        #[pymethod(name = "__enter__")]
-        fn enter(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<bool> {
+        #[pymethod]
+        fn __enter__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<bool> {
             Self::acquire(
                 zelf,
                 AcquireArgs {
@@ -283,8 +283,8 @@ mod _multiprocessing {
             Self::release(zelf, vm)
         }
 
-        #[pyclassmethod(name = "_rebuild")]
-        fn rebuild(
+        #[pyclassmethod]
+        fn _rebuild(
             cls: PyTypeRef,
             handle: isize,
             kind: i32,
@@ -401,23 +401,29 @@ mod _multiprocessing {
     }
 
     #[pyfunction]
-    fn closesocket(socket: usize, vm: &VirtualMachine) -> PyResult<()> {
-        host_multiprocessing::close_socket(socket as host_multiprocessing::RawSocket)
+    fn closesocket(handle: usize, vm: &VirtualMachine) -> PyResult<()> {
+        host_multiprocessing::close_socket(handle as host_multiprocessing::RawSocket)
             .map_err(|_| vm.new_last_os_error())
     }
 
     #[pyfunction]
-    fn recv(socket: usize, size: usize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
-        host_multiprocessing::recv_socket(socket as host_multiprocessing::RawSocket, size)
-            .map_err(|_| vm.new_last_os_error())
+    fn recv(handle: usize, size: usize, vm: &VirtualMachine) -> PyResult<Vec<u8>> {
+        let mut buf = vm
+            .allow_threads(|| {
+                host_multiprocessing::recv_socket(handle as host_multiprocessing::RawSocket, size)
+            })
+            .map_err(|error| error.to_pyexception(vm))?;
+        buf.shrink_to_fit();
+        Ok(buf)
     }
 
     #[pyfunction]
-    fn send(socket: usize, buf: ArgBytesLike, vm: &VirtualMachine) -> PyResult<core::ffi::c_int> {
-        buf.with_ref(|b| {
-            host_multiprocessing::send_socket(socket as host_multiprocessing::RawSocket, b)
+    fn send(handle: usize, buf: ArgBytesLike, vm: &VirtualMachine) -> PyResult<core::ffi::c_int> {
+        let buf = buf.borrow_buf_unlocked(vm)?;
+        vm.allow_threads(|| {
+            host_multiprocessing::send_socket(handle as host_multiprocessing::RawSocket, &buf)
         })
-        .map_err(|_| vm.new_last_os_error())
+        .map_err(|error| error.to_pyexception(vm))
     }
 }
 
@@ -509,15 +515,15 @@ mod _multiprocessing {
 
     #[derive(FromArgs)]
     struct SemLockNewArgs {
-        #[pyarg(positional)]
+        #[pyarg(any)]
         kind: i32,
-        #[pyarg(positional)]
+        #[pyarg(any)]
         value: i32,
-        #[pyarg(positional)]
+        #[pyarg(any)]
         maxvalue: i32,
-        #[pyarg(positional)]
+        #[pyarg(any)]
         name: String,
-        #[pyarg(positional)]
+        #[pyarg(any)]
         unlink: bool,
     }
 
@@ -719,8 +725,8 @@ mod _multiprocessing {
         }
 
         // _multiprocessing_SemLock___enter___impl
-        #[pymethod(name = "__enter__")]
-        fn enter(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<bool> {
+        #[pymethod]
+        fn __enter__(zelf: &Py<Self>, vm: &VirtualMachine) -> PyResult<bool> {
             // return _multiprocessing_SemLock_acquire_impl(self, 1, Py_None);
             Self::acquire(
                 zelf,
@@ -740,8 +746,8 @@ mod _multiprocessing {
 
         // Rebuild a SemLock from pickled state.
         // _multiprocessing_SemLock__rebuild_impl
-        #[pyclassmethod(name = "_rebuild")]
-        fn rebuild(
+        #[pyclassmethod]
+        fn _rebuild(
             cls: PyTypeRef,
             _handle: isize,
             kind: i32,

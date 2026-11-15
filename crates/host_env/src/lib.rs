@@ -13,6 +13,7 @@ pub mod errno;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[path = "errno_wasm.rs"]
 pub mod errno;
+mod file_mode;
 #[cfg(any(unix, windows, target_os = "wasi"))]
 pub mod io;
 #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
@@ -36,6 +37,7 @@ pub mod locale;
 #[cfg(feature = "native-certs")]
 pub mod native_certs;
 pub mod readline;
+pub mod remote_debugging;
 #[cfg(feature = "ssl")]
 pub mod ssl;
 

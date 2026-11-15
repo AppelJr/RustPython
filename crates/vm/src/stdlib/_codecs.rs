@@ -9,16 +9,47 @@ mod _codecs {
     use core::hint::cold_path;
 
     use crate::codecs::{ErrorsHandler, PyDecodeContext, PyEncodeContext};
-    use crate::common::encodings;
-    use crate::common::wtf8::Wtf8Buf;
+    use crate::common::encodings::{self, DecodeContext};
+    use crate::common::wtf8::{CodePoint, Wtf8Buf};
     use crate::{
         AsObject, PyObjectRef, PyResult, VirtualMachine,
-        builtins::{PyBytesRef, PyStrRef, PyUtf8StrRef},
+        builtins::{PyBytesRef, PyInt, PyStr, PyStrRef, PyUtf8StrRef},
         codecs,
         convert::TryFromObject,
         exceptions::nul_char_error,
-        function::ArgBytesLike,
+        function::{ArgBytesLike, OptionalOption},
     };
+    use num_traits::ToPrimitive;
+
+    #[derive(FromArgs)]
+    struct NormalizeEncodingArgs {
+        #[pyarg(any)]
+        encoding: PyStrRef,
+    }
+
+    #[pyfunction]
+    fn _normalize_encoding(args: NormalizeEncodingArgs, vm: &VirtualMachine) -> PyResult<String> {
+        let encoding = args.encoding;
+        // CPython converts the entire input to UTF-8 before scanning for NUL.
+        if !encoding.is_utf8() {
+            let ctx = PyEncodeContext::new(encodings::utf8::ENCODING_NAME, &encoding, vm);
+            encodings::utf8::encode(ctx, &encodings::errors::Strict)?;
+        }
+        let mut normalized = String::with_capacity(encoding.byte_len());
+        let mut punct = false;
+        for byte in encoding.as_bytes().iter().copied().take_while(|b| *b != 0) {
+            if byte.is_ascii_alphanumeric() || byte == b'.' {
+                if punct && !normalized.is_empty() {
+                    normalized.push('_');
+                }
+                normalized.push(char::from(byte));
+                punct = false;
+            } else {
+                punct = true;
+            }
+        }
+        Ok(normalized)
+    }
 
     #[pyfunction]
     fn register(search_function: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
@@ -160,8 +191,8 @@ mod _codecs {
         data: ArgBytesLike,
         #[pyarg(positional, optional)]
         errors: Option<PyUtf8StrRef>,
-        #[pyarg(positional, name = "final", default)]
-        final_decode: bool,
+        #[pyarg(positional, default)]
+        r#final: bool,
     }
 
     impl DecodeArgs {
@@ -172,7 +203,7 @@ mod _codecs {
         {
             let ctx = PyDecodeContext::new(name, &self.data, vm);
             let errors = ErrorsHandler::new(self.errors.as_deref(), vm);
-            decode(ctx, &errors, self.final_decode)
+            decode(ctx, &errors, self.r#final)
         }
     }
 
@@ -211,7 +242,7 @@ mod _codecs {
                 .as_ref()
                 .is_some_and(|s| s.is(identifier!(vm, surrogatepass)))
         {
-            return Ok((args.str.as_bytes().to_vec(), args.str.byte_len()));
+            return Ok((args.str.as_bytes().to_vec(), args.str.char_len()));
         }
         do_codec!(utf8::encode, args, vm)
     }
@@ -369,8 +400,8 @@ mod _codecs {
         data: PyObjectRef,
         #[pyarg(positional, optional)]
         errors: Option<PyUtf8StrRef>,
-        #[pyarg(positional, name = "final", default = true)]
-        final_decode: bool,
+        #[pyarg(positional, default = true)]
+        r#final: bool,
     }
 
     impl EscapeTextDecodeArgs {
@@ -389,8 +420,7 @@ mod _codecs {
         let data = args.bytes(vm)?;
         let ctx = PyDecodeContext::new(encodings::unicode_escape::ENCODING_NAME, &data, vm);
         let errors = ErrorsHandler::new(args.errors.as_deref(), vm);
-        let (text, consumed, note) =
-            encodings::unicode_escape::decode(ctx, &errors, args.final_decode)?;
+        let (text, consumed, note) = encodings::unicode_escape::decode(ctx, &errors, args.r#final)?;
         warn_escape(note, vm)?;
         Ok((text, consumed))
     }
@@ -409,7 +439,7 @@ mod _codecs {
         let data = args.bytes(vm)?;
         let ctx = PyDecodeContext::new(encodings::raw_unicode_escape::ENCODING_NAME, &data, vm);
         let errors = ErrorsHandler::new(args.errors.as_deref(), vm);
-        encodings::raw_unicode_escape::decode(ctx, &errors, args.final_decode)
+        encodings::raw_unicode_escape::decode(ctx, &errors, args.r#final)
     }
 
     #[pyfunction]
@@ -421,7 +451,7 @@ mod _codecs {
     fn utf_7_decode(args: DecodeArgs, vm: &VirtualMachine) -> DecodeResult {
         let ctx = PyDecodeContext::new(encodings::utf7::ENCODING_NAME, &args.data, vm);
         let errors = ErrorsHandler::new(args.errors.as_deref(), vm);
-        encodings::utf7::decode(ctx, &errors, args.final_decode)
+        encodings::utf7::decode(ctx, &errors, args.r#final)
     }
 
     #[derive(FromArgs)]
@@ -473,7 +503,7 @@ mod _codecs {
             ctx,
             &errors,
             encodings::utf16::ByteOrder::Native,
-            args.final_decode,
+            args.r#final,
         )?;
         Ok((text, consumed))
     }
@@ -497,7 +527,7 @@ mod _codecs {
             ctx,
             &errors,
             encodings::utf16::ByteOrder::Little,
-            args.final_decode,
+            args.r#final,
         )?;
         Ok((text, consumed))
     }
@@ -517,12 +547,8 @@ mod _codecs {
     fn utf_16_be_decode(args: DecodeArgs, vm: &VirtualMachine) -> DecodeResult {
         let ctx = PyDecodeContext::new(encodings::utf16::ENCODING_NAME_BE, &args.data, vm);
         let errors = ErrorsHandler::new(args.errors.as_deref(), vm);
-        let (text, consumed, _) = encodings::utf16::decode(
-            ctx,
-            &errors,
-            encodings::utf16::ByteOrder::Big,
-            args.final_decode,
-        )?;
+        let (text, consumed, _) =
+            encodings::utf16::decode(ctx, &errors, encodings::utf16::ByteOrder::Big, args.r#final)?;
         Ok((text, consumed))
     }
 
@@ -534,8 +560,8 @@ mod _codecs {
         errors: Option<PyUtf8StrRef>,
         #[pyarg(positional, default)]
         byteorder: i32,
-        #[pyarg(positional, name = "final", default)]
-        final_decode: bool,
+        #[pyarg(positional, default)]
+        r#final: bool,
     }
 
     #[pyfunction]
@@ -545,7 +571,7 @@ mod _codecs {
     ) -> PyResult<(Wtf8Buf, usize, i32)> {
         let ctx = PyDecodeContext::new(encodings::utf16::ENCODING_NAME, &args.data, vm);
         let errors = ErrorsHandler::new(args.errors.as_deref(), vm);
-        encodings::utf16::decode(ctx, &errors, wide_order(args.byteorder), args.final_decode)
+        encodings::utf16::decode(ctx, &errors, wide_order(args.byteorder), args.r#final)
     }
 
     #[pyfunction]
@@ -565,7 +591,7 @@ mod _codecs {
             ctx,
             &errors,
             encodings::utf32::ByteOrder::Native,
-            args.final_decode,
+            args.r#final,
         )?;
         Ok((text, consumed))
     }
@@ -589,7 +615,7 @@ mod _codecs {
             ctx,
             &errors,
             encodings::utf32::ByteOrder::Little,
-            args.final_decode,
+            args.r#final,
         )?;
         Ok((text, consumed))
     }
@@ -609,12 +635,8 @@ mod _codecs {
     fn utf_32_be_decode(args: DecodeArgs, vm: &VirtualMachine) -> DecodeResult {
         let ctx = PyDecodeContext::new(encodings::utf32::ENCODING_NAME_BE, &args.data, vm);
         let errors = ErrorsHandler::new(args.errors.as_deref(), vm);
-        let (text, consumed, _) = encodings::utf32::decode(
-            ctx,
-            &errors,
-            encodings::utf32::ByteOrder::Big,
-            args.final_decode,
-        )?;
+        let (text, consumed, _) =
+            encodings::utf32::decode(ctx, &errors, encodings::utf32::ByteOrder::Big, args.r#final)?;
         Ok((text, consumed))
     }
 
@@ -625,7 +647,7 @@ mod _codecs {
     ) -> PyResult<(Wtf8Buf, usize, i32)> {
         let ctx = PyDecodeContext::new(encodings::utf32::ENCODING_NAME, &args.data, vm);
         let errors = ErrorsHandler::new(args.errors.as_deref(), vm);
-        encodings::utf32::decode(ctx, &errors, wide_order(args.byteorder), args.final_decode)
+        encodings::utf32::decode(ctx, &errors, wide_order(args.byteorder), args.r#final)
     }
 
     macro_rules! delegate_pycodecs {
@@ -650,9 +672,9 @@ mod _codecs {
     #[derive(FromArgs)]
     struct CharmapDecodeArgs {
         #[pyarg(positional)]
-        data: PyObjectRef,
-        #[pyarg(positional, optional)]
-        errors: Option<PyObjectRef>,
+        data: ArgBytesLike,
+        #[pyarg(positional, optional, py_default = "None")]
+        errors: OptionalOption<PyUtf8StrRef>,
         #[pyarg(positional, optional)]
         mapping: Option<PyObjectRef>,
     }
@@ -681,15 +703,103 @@ mod _codecs {
         delegate_pycodecs!(charmap_encode, forwarded, vm)
     }
     #[pyfunction]
-    fn charmap_decode(args: CharmapDecodeArgs, vm: &VirtualMachine) -> PyResult {
-        let mut forwarded = vec![args.data];
-        if args.mapping.is_some() && args.errors.is_none() {
-            forwarded.push(vm.ctx.new_str("strict").into());
-        } else {
-            push_optional(&mut forwarded, args.errors);
+    fn charmap_decode(args: CharmapDecodeArgs, vm: &VirtualMachine) -> DecodeResult {
+        let errors = args.errors.flatten();
+        if errors
+            .as_ref()
+            .is_some_and(|s| s.as_pystr().contains_nuls())
+        {
+            return Err(nul_char_error(vm));
         }
-        push_optional(&mut forwarded, args.mapping);
-        delegate_pycodecs!(charmap_decode, forwarded, vm)
+        // Charmap honors registry overrides even for standard error names.
+        let errors = ErrorsHandler::new_registered(errors.as_deref(), vm);
+        let Some(mapping) = args.mapping.filter(|mapping| !vm.is_none(mapping)) else {
+            let ctx = PyDecodeContext::new(encodings::latin_1::ENCODING_NAME, &args.data, vm);
+            return encodings::latin_1::decode(ctx, &errors);
+        };
+        let consumed = args.data.borrow_buf().len();
+        let mut ctx: Option<PyDecodeContext<'_>> = None;
+        let mut pos = 0;
+        let mut decoded = Wtf8Buf::with_capacity(consumed);
+        // Only exact strings bypass __getitem__; subclasses can override it.
+        let string_map = mapping
+            .downcast_ref_if_exact::<PyStr>(vm)
+            .map(|s| s.as_wtf8().code_points().take(256).collect::<Vec<_>>());
+        loop {
+            // Do not hold a buffer read guard across mapping callbacks: they
+            // may change the original bytearray without resizing it.
+            let byte = match &ctx {
+                Some(ctx) => ctx.full_data().get(pos).copied(),
+                None => args.data.borrow_buf().get(pos).copied(),
+            };
+            let Some(byte) = byte else { break };
+            let defined = if let Some(string_map) = &string_map {
+                if let Some(&cp) = string_map
+                    .get(usize::from(byte))
+                    .filter(|cp| cp.to_u32() != 0xfffe)
+                {
+                    decoded.push(cp);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                charmap_decode_mapping(&mapping, byte, &mut decoded, vm)?
+            };
+            if defined {
+                pos += 1;
+            } else {
+                // At the first error CPython switches to the exception's
+                // immutable bytes, including mutations made by this lookup.
+                let ctx = ctx.get_or_insert_with(|| {
+                    let data = vm.ctx.new_bytes(args.data.borrow_buf().to_vec());
+                    PyDecodeContext::new_owned("charmap", data, vm)
+                });
+                ctx.restart_from(pos)?;
+                let replacement =
+                    ctx.handle_error(&errors, pos..pos + 1, Some("character maps to <undefined>"))?;
+                decoded.push_wtf8(replacement.as_wtf8());
+                pos = ctx.position();
+            }
+        }
+        // The callback can replace its exception's input, but the codec reports
+        // the size of the original buffer, as PyUnicode_DecodeCharmap does.
+        Ok((decoded, consumed))
+    }
+
+    fn charmap_decode_mapping(
+        mapping: &PyObjectRef,
+        byte: u8,
+        decoded: &mut Wtf8Buf,
+        vm: &VirtualMachine,
+    ) -> PyResult<bool> {
+        let value = match mapping.get_item(vm.ctx.new_int(byte).as_object(), vm) {
+            Ok(value) => value,
+            Err(e) if e.fast_isinstance(vm.ctx.exceptions.lookup_error) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if vm.is_none(&value) {
+            return Ok(false);
+        }
+        if let Some(integer) = value.downcast_ref::<PyInt>() {
+            let cp = integer
+                .as_bigint()
+                .to_u32()
+                .and_then(CodePoint::from_u32)
+                .ok_or_else(|| vm.new_type_error("character mapping must be in range(0x110000)"))?;
+            if cp.to_u32() == 0xfffe {
+                return Ok(false);
+            }
+            decoded.push(cp);
+        } else if let Some(text) = value.downcast_ref::<PyStr>() {
+            if text.as_wtf8() == "\u{fffe}" {
+                return Ok(false);
+            }
+            decoded.push_wtf8(text.as_wtf8());
+        } else {
+            return Err(vm.new_type_error("character mapping must return integer, None or str"));
+        }
+        Ok(true)
     }
     #[pyfunction]
     fn charmap_build(args: CharmapBuildArgs, vm: &VirtualMachine) -> PyResult {
@@ -742,7 +852,7 @@ mod _codecs_windows {
     #[derive(FromArgs)]
     struct MbcsEncodeArgs {
         #[pyarg(positional)]
-        s: PyStrRef,
+        str: PyStrRef,
         #[pyarg(positional, optional)]
         errors: Option<PyUtf8StrRef>,
     }
@@ -750,14 +860,20 @@ mod _codecs_windows {
     #[pyfunction]
     fn mbcs_encode(args: MbcsEncodeArgs, vm: &VirtualMachine) -> PyResult<(Vec<u8>, usize)> {
         let errors = args.errors.as_ref().map_or("strict", |s| s.as_str());
-        let s = match args.s.to_str() {
+        let s = match args.str.to_str() {
             Some(s) => s,
             None => {
                 // String contains surrogates - not encodable with mbcs
-                return encode_code_page_errors(host_windows::CP_ACP, &args.s, errors, "mbcs", vm);
+                return encode_code_page_errors(
+                    host_windows::CP_ACP,
+                    &args.str,
+                    errors,
+                    "mbcs",
+                    vm,
+                );
             }
         };
-        let char_len = args.s.char_len();
+        let char_len = args.str.char_len();
 
         if s.is_empty() {
             return Ok((Vec::new(), char_len));
@@ -786,7 +902,7 @@ mod _codecs_windows {
         .map_err(|err| vm.new_os_error(format!("mbcs_encode failed: {err}")))?;
 
         if errors == "strict" && used_default_char {
-            return encode_code_page_errors(host_windows::CP_ACP, &args.s, errors, "mbcs", vm);
+            return encode_code_page_errors(host_windows::CP_ACP, &args.str, errors, "mbcs", vm);
         }
 
         buffer.truncate(result);
@@ -858,7 +974,7 @@ mod _codecs_windows {
     #[derive(FromArgs)]
     struct OemEncodeArgs {
         #[pyarg(positional)]
-        s: PyStrRef,
+        str: PyStrRef,
         #[pyarg(positional, optional)]
         errors: Option<PyUtf8StrRef>,
     }
@@ -866,14 +982,20 @@ mod _codecs_windows {
     #[pyfunction]
     fn oem_encode(args: OemEncodeArgs, vm: &VirtualMachine) -> PyResult<(Vec<u8>, usize)> {
         let errors = args.errors.as_ref().map_or("strict", |s| s.as_str());
-        let s = match args.s.to_str() {
+        let s = match args.str.to_str() {
             Some(s) => s,
             None => {
                 // String contains surrogates - not encodable with oem
-                return encode_code_page_errors(host_windows::CP_OEMCP, &args.s, errors, "oem", vm);
+                return encode_code_page_errors(
+                    host_windows::CP_OEMCP,
+                    &args.str,
+                    errors,
+                    "oem",
+                    vm,
+                );
             }
         };
-        let char_len = args.s.char_len();
+        let char_len = args.str.char_len();
 
         if s.is_empty() {
             return Ok((Vec::new(), char_len));
@@ -902,7 +1024,7 @@ mod _codecs_windows {
         .map_err(|err| vm.new_os_error(format!("oem_encode failed: {err}")))?;
 
         if errors == "strict" && used_default_char {
-            return encode_code_page_errors(host_windows::CP_OEMCP, &args.s, errors, "oem", vm);
+            return encode_code_page_errors(host_windows::CP_OEMCP, &args.str, errors, "oem", vm);
         }
 
         buffer.truncate(result);
@@ -977,7 +1099,7 @@ mod _codecs_windows {
         #[pyarg(positional)]
         code_page: i32,
         #[pyarg(positional)]
-        s: PyStrRef,
+        str: PyStrRef,
         #[pyarg(positional, optional)]
         errors: Option<PyUtf8StrRef>,
     }
@@ -1229,7 +1351,7 @@ mod _codecs_windows {
 
         let errors = args.errors.as_ref().map_or("strict", |s| s.as_str());
         let code_page = args.code_page as u32;
-        let char_len = args.s.char_len();
+        let char_len = args.str.char_len();
 
         if char_len == 0 {
             return Ok((Vec::new(), 0));
@@ -1238,7 +1360,7 @@ mod _codecs_windows {
         let encoding_name = code_page_encoding_name(code_page);
 
         // Fast path: try encoding the whole string at once (only if no surrogates)
-        if let Some(str_data) = args.s.to_str() {
+        if let Some(str_data) = args.str.to_str() {
             let wide: Vec<_> = OsStr::new(str_data).encode_wide().collect();
             if let Some(result) = try_encode_code_page_strict(code_page, &wide, vm)? {
                 return Ok((result, char_len));
@@ -1246,13 +1368,13 @@ mod _codecs_windows {
         }
 
         // Slow path: character by character with error handling
-        encode_code_page_errors(code_page, &args.s, errors, &encoding_name, vm)
+        encode_code_page_errors(code_page, &args.str, errors, &encoding_name, vm)
     }
 
     #[derive(FromArgs)]
     struct CodePageDecodeArgs {
         #[pyarg(positional)]
-        code_page: i32,
+        codepage: i32,
         #[pyarg(positional)]
         data: ArgBytesLike,
         #[pyarg(positional, optional)]
@@ -1530,12 +1652,12 @@ mod _codecs_windows {
     ) -> PyResult<(PyStrRef, usize)> {
         use crate::common::wtf8::Wtf8Buf;
 
-        if args.code_page < 0 {
+        if args.codepage < 0 {
             return Err(vm.new_value_error("invalid code page number"));
         }
 
         let errors = args.errors.as_ref().map_or("strict", |s| s.as_str());
-        let code_page = args.code_page as u32;
+        let code_page = args.codepage as u32;
         let data = args.data.borrow_buf();
         let is_final = args.r#final;
 
